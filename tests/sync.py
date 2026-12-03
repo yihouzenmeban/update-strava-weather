@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise sync with synthetic activities and no external API calls."""
 
+import contextlib
 import datetime as dt
 import fcntl
 import importlib.util
@@ -338,6 +339,28 @@ class SyncTests(SyncFixture):
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=5000.0,
                                           commute=True, visibility="only_me", description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
+        self.assertFalse((self.directory / ".strava_visibility_pending.json").exists())
+
+    def test_long_commute_ride_is_recorded_for_visibility(self):
+        # 超 10km 的通勤骑行：距离超线也不漏记，通勤就记入清单
+        # （2026-12-02 活动 21202704503：10.033km 通勤骑行，旧的 ≤10km 条件漏记）
+        self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=15000.0,
+                                          commute=True, visibility="everyone", description=BLOCK)
+        self.assert_success(self.sync("--activity-id", "123"))
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
+        pending = json.loads((self.directory / ".strava_visibility_pending.json").read_text())
+        self.assertEqual(pending, ["123"])
+
+    def test_long_non_commute_ride_is_not_recorded_for_visibility(self):
+        # 超 10km 的非通勤骑行：不是通勤就不记入清单
+        self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=15000.0,
+                                          commute=False, visibility="everyone", description=BLOCK)
+        self.assert_success(self.sync("--activity-id", "123"))
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
         self.assertFalse((self.directory / ".strava_visibility_pending.json").exists())
 
     def test_existing_short_ride_is_still_recorded_for_visibility(self):
@@ -943,9 +966,12 @@ class WeatherMathTests(unittest.TestCase):
 
         with patch.object(module.urllib.request, "urlopen", side_effect=urlopen), \
                 patch.object(module.time, "sleep") as sleep:
-            self.assertEqual(module.weather_annotation(activity, (39.9, 116.4))[0], "🌞")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(module.weather_annotation(activity, (39.9, 116.4))[0], "🌞")
         self.assertEqual(len(calls), 2)
         sleep.assert_called_once_with(120)
+        self.assertIn("120", buf.getvalue())
 
     def test_weather_429_twice_stops_batch_with_default_delay(self):
         module = self.load_module()
@@ -959,10 +985,13 @@ class WeatherMathTests(unittest.TestCase):
 
         with patch.object(module.urllib.request, "urlopen", side_effect=urlopen), \
                 patch.object(module.time, "sleep") as sleep:
-            with self.assertRaises(module.StopBatchError):
-                module.weather_annotation(activity, (39.9, 116.4))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(module.StopBatchError):
+                    module.weather_annotation(activity, (39.9, 116.4))
         self.assertEqual(len(calls), 2)
         sleep.assert_called_once_with(60)
+        self.assertIn("60", buf.getvalue())
 
     def test_weather_401_does_not_retry(self):
         module = self.load_module()

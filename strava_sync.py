@@ -233,7 +233,9 @@ def weather_annotation(activity, location, template=None):
             break
         except urllib.error.HTTPError as error:
             if error.code == 429 and attempt == 0:
-                time.sleep(weather_retry_delay(error))
+                delay = weather_retry_delay(error)
+                print(f"⏳ Open-Meteo 429，等待 {delay} 秒后重试")
+                time.sleep(delay)
                 continue
             if error.code in (401, 403, 429):
                 raise StopBatchError(f"Open-Meteo HTTP {error.code}，停止本轮处理，待处理记录已保留") from None
@@ -398,13 +400,14 @@ def process_activity(args, activity_id, activities, force=False):
     commute_fix = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
                    and (activity.get("distance") or 0) <= 10000
                    and not activity.get("commute"))
-    # 可见性：≤10km 骑行且尚未「只有你」的，记入待处理清单走网页改。
-    # 不依赖 commute 是否刚被翻过——骑行到站时 commute 可能已是 True，
-    # 旧条件（commute_fix 才记入）会静默漏记，见 2026-11-10 活动 20920035302。
+    # 可见性：通勤骑行且尚未「只有你」的，记入待处理清单走网页改。
+    # 通勤 = 到站时已是通勤，或本轮会被标成通勤（≤10km 待翻）：只看 commute_fix
+    # 会漏记到站已标通勤的（2026-11-10 活动 20920035302），只看距离会漏记
+    # 超 10km 的通勤骑行（2026-12-02 活动 21202704503，10.033km）。
     # 记入放在天气分支之前：天气已处理、无其它待改项时也会提前返回，
     # 可见性仍需处理，不能跟着跳过。
     needs_visibility = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
-                        and (activity.get("distance") or 0) <= 10000
+                        and (activity.get("commute") or commute_fix)
                         and activity.get("visibility") != "only_me")
     if needs_visibility and not args.dry_run:
         record_visibility_pending(activity_id)
