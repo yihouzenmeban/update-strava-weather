@@ -16,7 +16,8 @@ class IndoorActivity(ValueError):
 
 
 def build_updates(activity, *, template, title_config, emoji="", description="", peak_line="",
-                  reorder_enabled=True, reorder_only=False, map_style="", commute_fix=False, force=False):
+                  reorder_enabled=True, reorder_only=False, map_style="", commute_fix=False,
+                  visibility_fix=False, force=False):
     sport_type = activity.get("sport_type") or ""
     trainer = bool(activity.get("trainer"))
     if (trainer or sport_type.startswith("Virtual")) and not force:
@@ -42,6 +43,9 @@ def build_updates(activity, *, template, title_config, emoji="", description="",
         ("name", new_name, name), ("description", new_desc, desc)) if value != previous}
     if commute_fix:
         updates.update(commute=True, hide_from_home=True)
+    if visibility_fix:
+        # 可见性只往更私密改：通勤骑行且尚未「只有你」时随本次 PUT 改为 only_me。
+        updates["visibility"] = "only_me"
     map_style = map_style.strip()
     if map_style and (updates or reorder_only):
         # Map style cannot be read back; attach it to an existing write or an explicit ancillary update.
@@ -72,7 +76,8 @@ def main(argv):
             emoji=os.environ.get("WEATHER_EMOJI", ""), description=os.environ.get("WEATHER_DESC", ""),
             peak_line=os.environ.get("PEAK_LINE", ""), reorder_enabled=os.environ.get("REORDER_SUMMITBAG") == "1",
             reorder_only=reorder_only, map_style=os.environ.get("MAP_STYLE", ""),
-            commute_fix=os.environ.get("STRAVA_COMMUTE_FIX") == "1", force=os.environ.get("FORCE") == "1")
+            commute_fix=os.environ.get("STRAVA_COMMUTE_FIX") == "1",
+            visibility_fix=os.environ.get("STRAVA_VISIBILITY_FIX") == "1", force=os.environ.get("FORCE") == "1")
     except IndoorActivity as error:
         print(f"⏭️ {error}\n   如需清理已误标的旧天气标注，请加 FORCE=1")
         return 2

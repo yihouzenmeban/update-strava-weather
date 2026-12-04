@@ -281,10 +281,11 @@ def weather_annotation(activity, location, template=None):
 
 
 def update_activity(args, activity, emoji="", description="", peak_line="", reorder_only=False,
-                    map_style="", commute_fix=False):
+                    map_style="", commute_fix=False, visibility_fix=False):
     extra = {"WEATHER_EMOJI": emoji, "WEATHER_DESC": description, "WEATHER_EMOJI_FILE": "",
              "WEATHER_DESC_FILE": "", "PEAK_LINE": peak_line, "MAP_STYLE": map_style,
              "STRAVA_COMMUTE_FIX": "1" if commute_fix else "0",
+             "STRAVA_VISIBILITY_FIX": "1" if visibility_fix else "0",
              "YES": "1", "DRY_RUN": "1" if args.dry_run else "0",
              "STRAVA_REORDER_ONLY": "1" if reorder_only else "0",
              "REORDER_SUMMITBAG": "1" if args.reorder_summitbag else "0",
@@ -352,23 +353,6 @@ def map_style_for(args, activity):
     return config.get("no_power", "")
 
 
-def record_visibility_pending(activity_id):
-    """通勤步的可见性改不了（API 不支持），记入待处理清单，攒批后走网页改「只有你」。"""
-    path = ROOT / ".strava_visibility_pending.json"
-    try:
-        ids = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(ids, list):
-            ids = []
-    except (OSError, ValueError):
-        ids = []
-    if activity_id not in ids:
-        ids.append(activity_id)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text(json.dumps(ids), encoding="utf-8")
-        os.replace(temporary, path)
-    print(f"👁️ 活动 {activity_id} 已记入可见性待处理清单（API 改不了，需网页改「只有你」）")
-
-
 def process_activity(args, activity_id, activities, force=False):
     cached = activity_id in activities
     if not force and cached and (not args.reorder_summitbag or activities[activity_id] == "indoor"):
@@ -400,23 +384,22 @@ def process_activity(args, activity_id, activities, force=False):
     commute_fix = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
                    and (activity.get("distance") or 0) <= 10000
                    and not activity.get("commute"))
-    # 可见性：通勤骑行且尚未「只有你」的，记入待处理清单走网页改。
+    # 可见性：通勤骑行且尚未「只有你」的，visibility=only_me 随本次 PUT 一起提交。
     # 通勤 = 到站时已是通勤，或本轮会被标成通勤（≤10km 待翻）：只看 commute_fix
     # 会漏记到站已标通勤的（2026-11-10 活动 20920035302），只看距离会漏记
     # 超 10km 的通勤骑行（2026-12-02 活动 21202704503，10.033km）。
-    # 记入放在天气分支之前：天气已处理、无其它待改项时也会提前返回，
-    # 可见性仍需处理，不能跟着跳过。
-    needs_visibility = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
-                        and (activity.get("commute") or commute_fix)
-                        and activity.get("visibility") != "only_me")
-    if needs_visibility and not args.dry_run:
-        record_visibility_pending(activity_id)
+    # 判定放在天气分支之前：天气已处理、无其它待改项时也会走到 PUT，
+    # visibility 是 updates 里唯一的改动时同样会发 PUT，不会被提前返回跳过。
+    visibility_fix = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
+                      and (activity.get("commute") or commute_fix)
+                      and activity.get("visibility") != "only_me")
     map_style = map_style_for(args, activity)
     if not force and has_weather(activity.get("description"), args.weather_template):
         # 天气已由 gearaut 或我方写好（我方是兜底）：天气步跳过，
-        # 山峰/地图/通勤的改动攒成一次 PUT；无改动时脚本返回 existing
+        # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing
         status = update_activity(args, activity, peak_line=peak_line, reorder_only=True,
-                                 map_style=map_style, commute_fix=commute_fix)
+                                 map_style=map_style, commute_fix=commute_fix,
+                                 visibility_fix=visibility_fix)
         if status == "existing":
             print(f"⏭️ 活动 {activity_id} 天气已处理，无其它待改项")
             return None if cached else "existing"
@@ -427,9 +410,10 @@ def process_activity(args, activity_id, activities, force=False):
         if location is None:
             raise SyncError(f"活动 {activity_id} 无有效 GPS 坐标，请提供 --latitude 和 --longitude 后重试")
         emoji, description = weather_annotation(activity, location, args.weather_template)
-        # 无天气：天气块与山峰、地图样式、通勤改动同一次 PUT 写入
+        # 无天气：天气块与山峰、地图样式、通勤、可见性改动同一次 PUT 写入
         status = update_activity(args, activity, emoji, description, peak_line=peak_line,
-                                 map_style=map_style, commute_fix=commute_fix)
+                                 map_style=map_style, commute_fix=commute_fix,
+                                 visibility_fix=visibility_fix)
     return status
 
 

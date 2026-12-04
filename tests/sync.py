@@ -120,7 +120,7 @@ class SyncFixture(unittest.TestCase):
         self.environment = os.environ.copy()
         for name in ("ACTIVITY_ID", "YES", "DRY_RUN", "FORCE", "WEATHER_DESC", "WEATHER_DESC_FILE",
                      "WEATHER_EMOJI", "WEATHER_EMOJI_FILE", "WEATHER_TEMPLATE_FILE", "REORDER_SUMMITBAG", "MAP_STYLE",
-                     "STRAVA_COMMUTE_FIX",
+                     "STRAVA_COMMUTE_FIX", "STRAVA_VISIBILITY_FIX",
                      "STRAVA_SYNC_ACTIVITY_FILE", "STRAVA_REORDER_ONLY", "CLIENT_ID", "CLIENT_SECRET"):
             self.environment.pop(name, None)
         self.environment.update(PATH=f'{self.directory / "bin"}:{os.environ["PATH"]}',
@@ -289,19 +289,18 @@ class SyncTests(SyncFixture):
         self.assertEqual(json.loads(self.state.read_text())["activities"], {"123": "existing"})
 
     def test_short_ride_commute_fix_shares_one_put(self):
-        # ≤10km 非通勤骑行：通勤+静音与地图样式同一次 PUT；可见性记入待处理清单
+        # ≤10km 非通勤骑行：通勤+静音+可见性「只有你」与地图样式同一次 PUT
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=8000.0,
                                           commute=False, description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
         puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
         self.assertEqual(len(puts), 1)
         self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace",
-                                           "commute": True, "hide_from_home": True})
-        pending = json.loads((self.directory / ".strava_visibility_pending.json").read_text())
-        self.assertEqual(pending, ["123"])
+                                           "commute": True, "hide_from_home": True,
+                                           "visibility": "only_me"})
 
     def test_short_ride_without_weather_gets_everything_in_one_put(self):
-        # 无天气的短骑行：天气块、样式、通勤、静音仍只发一次 PUT
+        # 无天气的短骑行：天气块、样式、通勤、静音、可见性仍只发一次 PUT
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=8000.0,
                                           commute=False)
         self.assert_success(self.sync("--activity-id", "123"))
@@ -312,6 +311,7 @@ class SyncTests(SyncFixture):
         self.assertEqual(body["selected_polyline_style"], "pace")
         self.assertEqual(body["commute"], True)
         self.assertEqual(body["hide_from_home"], True)
+        self.assertEqual(body["visibility"], "only_me")
 
     def test_long_ride_is_not_commute_fixed(self):
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=15000.0,
@@ -320,60 +320,58 @@ class SyncTests(SyncFixture):
         puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
         self.assertEqual(len(puts), 1)
         self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
-        self.assertFalse((self.directory / ".strava_visibility_pending.json").exists())
+        self.assertNotIn("visibility", puts[0]["body"])
 
-    def test_already_commute_short_ride_is_recorded_for_visibility(self):
-        # 到站时 commute 已是 True 的短骑行：不重复改通勤，但可见性不是「只有你」仍要记入清单
+    def test_already_commute_short_ride_gets_visibility_in_put(self):
+        # 到站时 commute 已是 True 的短骑行：不重复改通勤，但可见性不是「只有你」时
+        # visibility=only_me 随同一次 PUT 提交
         # （2026-11-10 活动 20920035302：旧条件只看 commute_fix，静默漏记）
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=5000.0,
                                           commute=True, visibility="everyone", description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
         puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
         self.assertEqual(len(puts), 1)
-        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
-        pending = json.loads((self.directory / ".strava_visibility_pending.json").read_text())
-        self.assertEqual(pending, ["123"])
+        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace", "visibility": "only_me"})
 
-    def test_already_only_me_short_ride_is_not_recorded(self):
-        # 短骑行已是「只有你」：不再记入清单
+    def test_already_only_me_short_ride_keeps_visibility_out_of_put(self):
+        # 短骑行已是「只有你」：PUT 不带 visibility
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=5000.0,
                                           commute=True, visibility="only_me", description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
-        self.assertFalse((self.directory / ".strava_visibility_pending.json").exists())
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
 
-    def test_long_commute_ride_is_recorded_for_visibility(self):
-        # 超 10km 的通勤骑行：距离超线也不漏记，通勤就记入清单
+    def test_long_commute_ride_gets_visibility_in_put(self):
+        # 超 10km 的通勤骑行：距离超线也不漏改，visibility=only_me 随 PUT 提交
         # （2026-12-02 活动 21202704503：10.033km 通勤骑行，旧的 ≤10km 条件漏记）
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=15000.0,
                                           commute=True, visibility="everyone", description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
         puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
         self.assertEqual(len(puts), 1)
-        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
-        pending = json.loads((self.directory / ".strava_visibility_pending.json").read_text())
-        self.assertEqual(pending, ["123"])
+        self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace", "visibility": "only_me"})
 
-    def test_long_non_commute_ride_is_not_recorded_for_visibility(self):
-        # 超 10km 的非通勤骑行：不是通勤就不记入清单
+    def test_long_non_commute_ride_gets_no_visibility(self):
+        # 超 10km 的非通勤骑行：不是通勤就不改可见性
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=15000.0,
                                           commute=False, visibility="everyone", description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
         puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
         self.assertEqual(len(puts), 1)
         self.assertEqual(puts[0]["body"], {"selected_polyline_style": "pace"})
-        self.assertFalse((self.directory / ".strava_visibility_pending.json").exists())
 
-    def test_existing_short_ride_is_still_recorded_for_visibility(self):
-        # 天气已处理、无其它待改项的短骑行：即使状态为 existing 也要记入清单
-        # （记入发生在天气分支之前，不会被提前返回跳过）
+    def test_existing_short_ride_gets_visibility_only_put(self):
+        # 天气已处理、无其它待改项的短骑行：可见性是唯一变化时 PUT 照发，
+        # 只提交 visibility=only_me（不被提前返回跳过）
         (self.directory / "config.local.json").write_text(json.dumps(dict(self.config, map_style={"enabled": False})))
         self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=5000.0,
                                           commute=True, visibility="everyone", description=BLOCK)
         self.assert_success(self.sync("--activity-id", "123"))
-        self.assertFalse(any(entry.get("method") == "PUT" for entry in self.requests()))
-        self.assertEqual(json.loads(self.state.read_text())["activities"], {"123": "existing"})
-        pending = json.loads((self.directory / ".strava_visibility_pending.json").read_text())
-        self.assertEqual(pending, ["123"])
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0]["body"], {"visibility": "only_me"})
+        self.assertEqual(json.loads(self.state.read_text())["activities"], {"123": "updated"})
 
     def test_invalid_title_fails_before_any_requests_or_state_updates(self):
         (self.directory / "config.local.json").write_text(json.dumps(dict(self.config, title={"template": "{wrong}"})))

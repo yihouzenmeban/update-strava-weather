@@ -20,6 +20,7 @@
 | `distance` | 否 | 数字（米） | **文档未列出但实测接受**（手动活动 0→5000 生效） |
 | `selected_polyline_style` | **否** | 15 个值（见下表） | **文档未列出但实测接受**，HTTP 200；GET/PUT 返回中均不回显该字段，当前值只能去网页编辑页看 |
 | `private_note` | **否** | 字符串 | **文档未列出但实测接受**，仅自己可见的备注；PUT 后 GET 可查到 |
+| `visibility` | 是（2026-11-10 更新后） | `everyone` / `followers_only` / `only_me` | 2026-10-19 实测无变化；2026-11-10 API 更新后接受，只能往更私密改（改回公开需网页/App 手动）；2026-12-05 在测试活动上实测 PUT 生效（独立 GET 验证 `visibility=only_me`、`private=true`） |
 
 ### selected_polyline_style 可选值
 
@@ -45,7 +46,6 @@
 
 | 字段 | 测试值 | 结果 |
 |---|---|---|
-| `visibility` | `followers_only` | 无变化（仍为 `everyone`） |
 | `private` | `true` | 无变化（仍为 `false`） |
 | `perceived_exertion` | `7` / `activity[perceived_exertion]=8` | 无变化（仍为 `null`） |
 | `prefer_perceived_exertion` | `true` | 无变化（仍为 `null`） |

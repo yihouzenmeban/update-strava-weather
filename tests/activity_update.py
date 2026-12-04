@@ -55,6 +55,19 @@ class ActivityUpdateTests(unittest.TestCase):
         self.activity.update(self.build(emoji="🌞", description="天气 20.0°C", peak_line="⛰️ 新峰 (500 m)"))
         self.assertEqual(self.build(emoji="🌞", description="天气 20.0°C", peak_line="⛰️ 新峰 (500 m)"), {})
 
+    def test_visibility_only_me_is_added_for_commute_ride(self):
+        self.activity.update(sport_type="Ride", commute=True, visibility="everyone")
+        updates = self.build(emoji="🌞", description="天气 20.0°C", visibility_fix=True)
+        self.assertEqual(updates["visibility"], "only_me")
+
+    def test_visibility_can_be_only_change_in_reorder_mode(self):
+        self.activity.update(sport_type="Ride", commute=True, visibility="everyone")
+        self.assertEqual(self.build(reorder_only=True, visibility_fix=True), {"visibility": "only_me"})
+
+    def test_visibility_not_added_without_flag(self):
+        self.activity.update(sport_type="Ride", commute=True, visibility="everyone")
+        self.assertNotIn("visibility", self.build(emoji="🌞", description="天气 20.0°C"))
+
     def test_map_style_can_be_only_change_in_reorder_mode(self):
         self.assertEqual(self.build(reorder_only=True, map_style="power"), {"selected_polyline_style": "power"})
         self.assertEqual(self.build(map_style="power"), {})
