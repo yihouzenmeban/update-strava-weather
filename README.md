@@ -148,6 +148,12 @@ python3 project_config.py migrate
 
 天气取值沿用活动开始时间加 `moving_time` 的区间，包含区间内采样点及首尾插值。emoji 的夜间判断使用 `start_date_local` 的当地钟表时间。Open-Meteo 请求使用 UTC 时间戳，近期活动用 forecast `minutely_15`，超过 5 天用 archive `hourly`，不会对缺失数据外推。
 
+### 标题同步到佳明
+
+Strava 标题（实时取）去掉 12 个天气/冷热 emoji（`weather_template.py` 的 `WEATHER_EMOJIS` 加 `🌥️`，其余一律不去）后，同步到佳明国际区和国区活动名，只改名、不动其它字段。Strava 的 `external_id` 是 `garmin_ping_xxx` 设备号、不是佳明活动 id，对应靠开始时间（±60 秒）+ 距离（±50 米）+ 类型匹配。
+
+新活动：流水线处理成功、标题定稿后记入 `.strava_title_pending.json`（只记 36 小时内新活动，补扫旧活动不记），每天 10:00 由 `title_sync.py` 逐条同步，改完删条目；失败留缓存重试，3 次失败写统一失败队列。历史活动：`title_backfill.py` 从新到旧全量补扫，标题已一致的跳过不 PUT，每条落盘进度（`~/workspace/strava-title-sync/backfill-progress.json`），支持断点续跑；默认一批 100 条或 30 分钟。佳明侧用 garth `client.connectapi`（国际区 `account_a`、国区 `account_a_cn` 的 token），改名最小体 `{"activityId", "activityName"}`，改完回读核验（国区读侧有几秒延迟，回读不一致时等 5 秒再读，最多 3 次）。
+
 ### 定时与手动调用
 
 需要定时运行时，可自行将下例加入 crontab（替换仓库路径；此仓库不会自动安装定时任务）：

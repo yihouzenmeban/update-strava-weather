@@ -265,6 +265,7 @@ case "${1:-all}" in
   security) python3 "$ROOT_DIR/tests/security.py" ;;
   config) python3 "$ROOT_DIR/tests/config.py" ;;
   sync) python3 "$ROOT_DIR/tests/sync.py" ;;
+  title_sync) python3 "$ROOT_DIR/tests/title_sync.py" ;;
   api_usage) python3 "$ROOT_DIR/tests/api_usage.py" ;;
   peaks) python3 "$ROOT_DIR/tests/peaks.py" ;;
   templates) python3 "$ROOT_DIR/tests/templates.py" ;;
@@ -279,6 +280,7 @@ case "${1:-all}" in
     python3 "$ROOT_DIR/tests/activity_update.py"
     python3 "$ROOT_DIR/tests/security.py"
     python3 "$ROOT_DIR/tests/sync.py"
+    python3 "$ROOT_DIR/tests/title_sync.py"
     python3 "$ROOT_DIR/tests/api_usage.py"
     python3 "$ROOT_DIR/tests/peaks.py"
     python3 "$ROOT_DIR/tests/webhook.py"

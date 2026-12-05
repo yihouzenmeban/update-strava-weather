@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""Exercise Strava title -> Garmin title sync with no external API calls."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import title_sync
+
+
+class FakeGarminClient:
+    """In-memory Garmin client: normalized records + rename log."""
+
+    def __init__(self, records):
+        self.records = [dict(r) for r in records]
+        self.renames = []  # (activity_id, new_name)
+        self.fail_rename_ids = set()
+
+    def find(self, start, distance_m, garmin_type):
+        return title_sync.match_garmin_activity(
+            {"start": start, "distance_m": distance_m, "garmin_type": garmin_type},
+            self.records)
+
+    def current_name(self, activity_id):
+        for record in self.records:
+            if str(record.get("activity_id") or record.get("activityId")) == str(activity_id):
+                return record.get("name") or record.get("activityName")
+        return None
+
+    def rename(self, activity_id, new_name):
+        if str(activity_id) in self.fail_rename_ids:
+            raise title_sync.GarminError(f"rename failed for {activity_id}")
+        self.renames.append((str(activity_id), new_name))
+        for record in self.records:
+            if str(record.get("activity_id") or record.get("activityId")) == str(activity_id):
+                if "name" in record:
+                    record["name"] = new_name
+                if "activityName" in record:
+                    record["activityName"] = new_name
+        return True
+
+
+def strava_activity(activity_id=1, name="晨跑 🌞", start="2026-12-02T13:55:27Z",
+                    distance=10033.0, sport_type="Ride"):
+    # start_date 是真 UTC；start_date_local 是本地墙钟（Strava 会在后面补一个 Z）。
+    import datetime as dt
+    utc = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
+    local = utc.astimezone(dt.timezone(dt.timedelta(hours=8)))
+    return {"id": activity_id, "name": name, "start_date": start,
+            "start_date_local": local.strftime("%Y-%m-%dT%H:%M:%SZ"), "distance": distance,
+            "sport_type": sport_type}
+
+
+def garmin_record(activity_id=101, name="朝阳区 骑行", start_local="2026-12-02 21:55:27",
+                  distance_km=10.03, type_key="cycling"):
+    return {"activity_id": activity_id, "name": name, "type": type_key,
+            "start_local": start_local, "distance_km": distance_km}
+
+
+class CleanTitleTest(unittest.TestCase):
+    def test_removes_each_strip_emoji(self):
+        for emoji in title_sync.TITLE_STRIP_EMOJIS:
+            self.assertEqual(title_sync.clean_title(f"晨跑 {emoji}"), "晨跑")
+
+    def test_removes_combined_weather_and_cold(self):
+        self.assertEqual(title_sync.clean_title("Morning Trail Run 🌞🥶"),
+                         "Morning Trail Run")
+        self.assertEqual(title_sync.clean_title("晚间骑行 🌙"), "晚间骑行")
+        self.assertEqual(title_sync.clean_title("晨间骑行 🌥️"), "晨间骑行")
+        self.assertEqual(title_sync.clean_title("跑步 🌧️💨"), "跑步")
+
+    def test_keeps_other_emoji_and_text(self):
+        self.assertEqual(title_sync.clean_title("跑步 🏃"), "跑步 🏃")
+        self.assertEqual(title_sync.clean_title("测试 🍚"), "测试 🍚")
+        self.assertEqual(title_sync.clean_title("越野跑（上午）"), "越野跑（上午）")
+
+    def test_collapses_whitespace_and_empty(self):
+        self.assertEqual(title_sync.clean_title("跑步  🌧️  "), "跑步")
+        self.assertEqual(title_sync.clean_title("🌞🥶"), "")
+        self.assertEqual(title_sync.clean_title("晨跑 🌞 5km"), "晨跑 5km")
+
+    def test_variant_selector_after_emoji_is_removed_too(self):
+        # Strava 标题常写作 🥵️（U+1F975 + U+FE0F）；只去 emoji 本体会残留看不见的 ️。
+        self.assertEqual(title_sync.clean_title("香山五攀 🌞🥵️"), "香山五攀")
+        self.assertEqual(title_sync.clean_title("跑步🥵️ 5km"), "跑步 5km")
+        self.assertEqual(title_sync.clean_title("🥵️"), "")
+
+
+class MatchTest(unittest.TestCase):
+    def test_exact_match_real_ride(self):
+        # 实测：Strava 21202704503 与佳明 25268589071，开始时间分秒不差，距离差 3 米。
+        activity = strava_activity()
+        record = garmin_record()
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": title_sync.strava_garmin_type(activity["sport_type"])},
+            [record])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activity_id"], 101)
+
+    def test_start_outside_tolerance(self):
+        activity = strava_activity()
+        record = garmin_record(start_local="2026-12-02 21:56:28")  # 61 秒后
+        self.assertIsNone(title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [record]))
+
+    def test_distance_outside_tolerance(self):
+        activity = strava_activity()
+        record = garmin_record(distance_km=10.09)  # 差 57 米
+        self.assertIsNone(title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [record]))
+
+    def test_type_mismatch(self):
+        activity = strava_activity()
+        record = garmin_record(type_key="running")
+        self.assertIsNone(title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [record]))
+
+    def test_ambiguous_two_candidates(self):
+        activity = strava_activity()
+        first = garmin_record(activity_id=101)
+        second = garmin_record(activity_id=102)  # 同一秒、同一距离
+        self.assertIsNone(title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [first, second]))
+
+    def test_connectapi_list_record_shape(self):
+        activity = strava_activity()
+        record = {"activityId": 202, "activityName": "朝阳区 骑行",
+                  "activityType": {"typeKey": "cycling"},
+                  "startTimeLocal": "2026-12-02 21:55:27", "distance": 10030.0}
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [record])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activityId"], 202)
+
+    def test_unknown_sport_type_has_no_match(self):
+        self.assertIsNone(title_sync.strava_garmin_type("AlpineSki"))
+
+
+class PendingStoreTest(unittest.TestCase):
+    def test_record_load_remove_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = title_sync.PendingStore(Path(directory) / "pending.json")
+            self.assertEqual(store.load(), {})
+            store.record(strava_activity(activity_id=111))
+            store.record(strava_activity(activity_id=222))
+            entries = store.load()
+            self.assertEqual(set(entries), {"111", "222"})
+            self.assertEqual(entries["111"]["sport_type"], "Ride")
+            store.record(strava_activity(activity_id=111))  # 重复记不重复
+            self.assertEqual(len(store.load()), 2)
+            store.remove("111")
+            self.assertEqual(set(store.load()), {"222"})
+
+    def test_corrupt_file_loads_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pending.json"
+            path.write_text("not json", encoding="utf-8")
+            self.assertEqual(title_sync.PendingStore(path).load(), {})
+
+    def test_attempts_tracking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = title_sync.PendingStore(Path(directory) / "pending.json")
+            store.record(strava_activity(activity_id=111))
+            store.mark_failed("111", "boom")
+            entry = store.load()["111"]
+            self.assertEqual(entry["attempts"], 1)
+            self.assertEqual(entry["last_error"], "boom")
+            store.mark_failed("111", "boom again")
+            self.assertEqual(store.load()["111"]["attempts"], 2)
+
+
+class RecordPendingTest(unittest.TestCase):
+    def test_dry_run_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            title_sync.record_title_pending(strava_activity(), dry_run=True,
+                                            root=Path(directory))
+            self.assertFalse((Path(directory) / ".strava_title_pending.json").exists())
+
+    def test_old_activity_not_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            old = strava_activity(start="2026-11-01T07:00:00Z")
+            title_sync.record_title_pending(old, root=Path(directory))
+            self.assertEqual(title_sync.PendingStore(
+                Path(directory) / ".strava_title_pending.json").load(), {})
+
+    def test_missing_fields_not_recorded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            broken = {"id": 999, "name": "x"}
+            title_sync.record_title_pending(broken, root=Path(directory))
+            self.assertFalse((Path(directory) / ".strava_title_pending.json").exists())
+
+    def test_recent_activity_recorded(self):
+        import datetime as dt
+        recent = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)
+        with tempfile.TemporaryDirectory() as directory:
+            activity = strava_activity(start=recent.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            title_sync.record_title_pending(activity, root=Path(directory))
+            entries = title_sync.PendingStore(
+                Path(directory) / ".strava_title_pending.json").load()
+            self.assertEqual(set(entries), {"1"})
+
+
+class SyncOneTest(unittest.TestCase):
+    def test_happy_path_renames_both_sides(self):
+        com = FakeGarminClient([garmin_record()])
+        cn = FakeGarminClient([{"activityId": 202, "activityName": "朝阳区 骑行",
+                                "activityType": {"typeKey": "cycling"},
+                                "startTimeLocal": "2026-12-02 21:55:27",
+                                "distance": 10030.0}])
+        outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, cn)
+        self.assertEqual(outcome["status"], "renamed")
+        self.assertEqual(com.renames, [("101", "晚间骑行")])
+        self.assertEqual(cn.renames, [("202", "晚间骑行")])
+
+    def test_skips_when_already_equal(self):
+        com = FakeGarminClient([garmin_record(name="晚间骑行")])
+        cn = FakeGarminClient([{"activityId": 202, "activityName": "晚间骑行",
+                                "activityType": {"typeKey": "cycling"},
+                                "startTimeLocal": "2026-12-02 21:55:27",
+                                "distance": 10030.0}])
+        outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, cn)
+        self.assertEqual(outcome["status"], "skipped_equal")
+        self.assertEqual(com.renames, [])
+        self.assertEqual(cn.renames, [])
+
+    def test_skips_when_cleaned_title_empty(self):
+        com = FakeGarminClient([garmin_record()])
+        cn = FakeGarminClient([])
+        outcome = title_sync.sync_one(strava_activity(name="🌞🥶"), com, cn)
+        self.assertEqual(outcome["status"], "skipped_empty")
+        self.assertEqual(com.renames, [])
+        self.assertEqual(cn.renames, [])
+
+    def test_com_no_match_cn_still_renamed(self):
+        com = FakeGarminClient([])
+        cn = FakeGarminClient([{"activityId": 202, "activityName": "朝阳区 骑行",
+                                "activityType": {"typeKey": "cycling"},
+                                "startTimeLocal": "2026-12-02 21:55:27",
+                                "distance": 10030.0}])
+        outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, cn)
+        self.assertEqual(outcome["com"], "no_match")
+        self.assertEqual(outcome["cn"], "renamed")
+        self.assertEqual(cn.renames, [("202", "晚间骑行")])
+
+    def test_rename_failure_reports_error(self):
+        com = FakeGarminClient([garmin_record()])
+        com.fail_rename_ids.add("101")
+        cn = FakeGarminClient([])
+        outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, cn)
+        self.assertEqual(outcome["status"], "failed")
+        self.assertIn("101", outcome["error"])
+
+    def test_unconfigured_cn_is_terminal_not_failed(self):
+        com = FakeGarminClient([garmin_record()])
+        outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, None)
+        self.assertEqual(outcome["status"], "renamed")
+        self.assertEqual(outcome["cn"], "unconfigured")
+
+    def test_dry_run_does_not_rename(self):
+        com = FakeGarminClient([garmin_record()])
+        cn = FakeGarminClient([])
+        outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, cn,
+                                      dry_run=True)
+        self.assertEqual(outcome["status"], "would_rename")
+        self.assertEqual(com.renames, [])
+
+
+class VerifyRetryTest(unittest.TestCase):
+    def _client(self, domain):
+        client = title_sync.GarthActivityClient.__new__(title_sync.GarthActivityClient)
+        client.domain = domain
+        client.token_path = Path("/tmp/nope.enc")
+        client.records = []
+        client.persist_token = lambda: None
+        return client
+
+    def test_com_verify_retries_after_stale_read(self):
+        client = self._client("garmin.com")
+        fake = MagicMock()
+        fake.connectapi.side_effect = [
+            None, {"activityName": "旧名"}, {"activityName": "新名"}]
+        client.client = fake
+        with patch("time.sleep") as sleep:
+            self.assertTrue(client.rename(101, "新名"))
+        self.assertEqual(fake.connectapi.call_count, 3)
+        sleep.assert_called_once_with(title_sync.VERIFY_DELAY_S)
+
+    def test_cn_verify_retries_after_stale_list_read(self):
+        client = self._client("garmin.cn")
+        client.records = [{"activityId": 202, "activityName": "旧名", "_index": 0}]
+        reads = {"count": 0}
+
+        def list_page(start, limit):
+            reads["count"] += 1
+            name = "旧名" if reads["count"] == 1 else "新名"
+            return [{"activityId": 202, "activityName": name}]
+
+        client.list_page = list_page
+        fake = MagicMock()
+        fake.connectapi.return_value = None
+        client.client = fake
+        with patch("time.sleep"):
+            self.assertTrue(client.rename(202, "新名"))
+        self.assertEqual(reads["count"], 2)
+
+    def test_verify_still_fails_after_retries(self):
+        client = self._client("garmin.com")
+        fake = MagicMock()
+        fake.connectapi.side_effect = [
+            None, {"activityName": "旧名"}, {"activityName": "旧名"},
+            {"activityName": "旧名"}]
+        client.client = fake
+        with patch("time.sleep"):
+            with self.assertRaises(title_sync.GarminError):
+                client.rename(101, "新名")
+        self.assertEqual(fake.connectapi.call_count, 4)  # PUT + 3 次回读
+
+
+class FailureQueueTest(unittest.TestCase):
+    def test_entry_format(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "failed.jsonl"
+            title_sync.report_failure(path, "strava-title-sync-daily",
+                                      "Strava 标题同步", "boom", attempt=3)
+            entry = json.loads(path.read_text(encoding="utf-8").strip())
+            self.assertEqual(entry["job_id"], "strava-title-sync-daily")
+            self.assertEqual(entry["job_title"], "Strava 标题同步")
+            self.assertEqual(entry["attempt"], 3)
+            self.assertEqual(entry["error"], "boom")
+            self.assertIn("failed_at", entry)
+
+
+if __name__ == "__main__":
+    unittest.main()

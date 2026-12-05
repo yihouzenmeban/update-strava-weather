@@ -102,7 +102,8 @@ class SyncFixture(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
         for name in ("update_strava_weather.sh", "strava_common.sh", "strava_sync.py", "weather_template.py",
-                     "project_config.py", "config.default.json", "peaks.py", "api_usage.py", "activity_update.py"):
+                     "project_config.py", "config.default.json", "peaks.py", "api_usage.py", "activity_update.py",
+                     "title_sync.py"):
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, self.directory)
         self.config = {"strava": {"client_id": "test-client-id", "client_secret": "test-client-secret"}}
@@ -861,6 +862,20 @@ class SyncTests(SyncFixture):
         query = parse_qs(urlsplit(self.requests()[0]["url"]).query)
         self.assertEqual(int(query["after"][0]), state["scan_from"] - 1)
         self.assertEqual(set(json.loads(self.state.read_text())["activities"]), {"123"})
+
+
+    def test_title_pending_records_recent_activity(self):
+        self.activity["distance"] = 10033.0
+        self.assert_success(self.sync("--activity-id", "123"))
+        pending = json.loads((self.directory / ".strava_title_pending.json").read_text())
+        self.assertEqual(set(pending["entries"]), {"123"})
+        self.assertEqual(pending["entries"]["123"]["sport_type"], "Run")
+        self.assertEqual(pending["entries"]["123"]["distance"], 10033.0)
+
+    def test_title_pending_skips_dry_run(self):
+        self.activity["distance"] = 10033.0
+        self.assert_success(self.sync("--activity-id", "123", "--dry-run"))
+        self.assertFalse((self.directory / ".strava_title_pending.json").exists())
 
 
 class WeatherMathTests(unittest.TestCase):

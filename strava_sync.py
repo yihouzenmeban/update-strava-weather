@@ -21,6 +21,7 @@ from urllib.parse import urlencode
 
 from weather_template import has_weather, load_template
 from project_config import load_config
+from title_sync import record_title_pending
 
 
 def peak_helpers():
@@ -402,6 +403,7 @@ def process_activity(args, activity_id, activities, force=False):
                                  visibility_fix=visibility_fix)
         if status == "existing":
             print(f"⏭️ 活动 {activity_id} 天气已处理，无其它待改项")
+            record_title_pending(activity, args.dry_run, root=ROOT)
             return None if cached else "existing"
     else:
         location = coordinates([args.latitude, args.longitude]) if args.latitude is not None else coordinates(activity.get("start_latlng"))
@@ -414,6 +416,8 @@ def process_activity(args, activity_id, activities, force=False):
         status = update_activity(args, activity, emoji, description, peak_line=peak_line,
                                  map_style=map_style, commute_fix=commute_fix,
                                  visibility_fix=visibility_fix)
+    # 标题已定稿：36 小时内新活动记入标题同步缓存（旧活动补扫不记）。
+    record_title_pending(activity, args.dry_run, root=ROOT)
     return status
 
 
