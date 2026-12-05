@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 import title_sync
+import title_backfill
 
 
 class FakeGarminClient:
@@ -347,6 +348,82 @@ class FailureQueueTest(unittest.TestCase):
             self.assertEqual(entry["attempt"], 3)
             self.assertEqual(entry["error"], "boom")
             self.assertIn("failed_at", entry)
+
+
+class RunBackfillIdsFileTest(unittest.TestCase):
+    """--ids-file 只处理文件里的活动（并行分片），分页路径不受影响。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.log_dir = Path(self.tmp.name) / "logs"
+        self.log_dir.mkdir()
+        (self.log_dir / "com-activities.json").write_text(
+            json.dumps([garmin_record()]), encoding="utf-8")
+        (self.log_dir / "cn-activities.json").write_text(
+            json.dumps([garmin_record(activity_id=201)]), encoding="utf-8")
+        self.com = FakeGarminClient([garmin_record()])
+        self.cn = FakeGarminClient([garmin_record(activity_id=201)])
+        self.progress_path = Path(self.tmp.name) / "progress.json"
+        self.ids_path = Path(self.tmp.name) / "ids.json"
+
+    def _run(self, argv):
+        tracker_cls = MagicMock()
+        tracker_cls.return_value.check_budget.return_value = (True, "")
+        patches = [
+            patch("title_sync.build_com_client", return_value=self.com),
+            patch("title_sync.build_cn_client", return_value=self.cn),
+            patch("api_usage.UsageTracker", tracker_cls),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return title_backfill.run_backfill(argv)
+
+    def test_ids_file_processes_only_listed_and_skips_done(self):
+        activities = [
+            strava_activity(activity_id=1),
+            strava_activity(activity_id=2, name="午间跑步 🌞",
+                            start="2026-12-03T04:00:00Z", distance=5000.0,
+                            sport_type="Run"),
+            strava_activity(activity_id=3, name="晚间骑行 🌙",
+                            start="2026-12-03T14:00:00Z", distance=8000.0,
+                            sport_type="Ride"),
+        ]
+        self.ids_path.write_text(json.dumps(activities), encoding="utf-8")
+        self.progress_path.write_text(json.dumps({
+            "started_at": "2026-12-05T00:00:00+08:00",
+            "counts": {"processed": 0, "renamed": 0, "skipped_equal": 0,
+                       "skipped_empty": 0, "no_match": 0, "failed": 0},
+            "done_ids": ["3"], "failures": {}, "renamed": {"com": {}, "cn": {}},
+        }), encoding="utf-8")
+        with patch("title_backfill.strava_read_strava") as list_mock:
+            list_mock.side_effect = AssertionError("分页不应在 ids-file 模式调用")
+            rc = self._run(["--ids-file", str(self.ids_path),
+                            "--log-dir", str(self.log_dir),
+                            "--progress-file", str(self.progress_path),
+                            "--max-items", "0", "--max-minutes", "30"])
+        self.assertEqual(rc, 0)
+        list_mock.assert_not_called()
+        progress = json.loads(self.progress_path.read_text(encoding="utf-8"))
+        self.assertEqual(sorted(progress["done_ids"], key=int), ["1", "2", "3"])
+        self.assertEqual(progress["counts"]["processed"], 2)
+        self.assertEqual(progress["counts"]["renamed"], 1)
+        self.assertEqual(progress["counts"]["no_match"], 1)
+        # id 1 两边都改名，id 3 已做过不再处理
+        self.assertEqual(self.com.renames, [("101", "晨跑")])
+        self.assertEqual(self.cn.renames, [("201", "晨跑")])
+
+    def test_paging_path_still_works(self):
+        batch = [strava_activity(activity_id=1)]
+        with patch("title_backfill.strava_read_strava",
+                   return_value=batch) as list_mock:
+            rc = self._run(["--log-dir", str(self.log_dir),
+                            "--progress-file", str(self.progress_path),
+                            "--max-items", "0", "--max-minutes", "30"])
+        self.assertEqual(rc, 0)
+        list_mock.assert_called_once()
+        self.assertEqual(self.com.renames, [("101", "晨跑")])
 
 
 if __name__ == "__main__":
