@@ -107,17 +107,56 @@ class MatchTest(unittest.TestCase):
         self.assertIsNotNone(matched)
         self.assertEqual(matched["activity_id"], 101)
 
-    def test_start_outside_tolerance(self):
+    def test_start_ten_minutes_apart_still_matches(self):
+        # 放宽后：开始差 10 分钟、距离对得上，仍是同一趟。
         activity = strava_activity()
-        record = garmin_record(start_local="2026-12-02 21:56:28")  # 61 秒后
+        record = garmin_record(start_local="2026-12-02 22:05:27")  # 10 分钟后
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [record])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activity_id"], 101)
+
+    def test_distance_800m_apart_still_matches(self):
+        # 放宽后：距离差 797 米、开始时间对得上，仍是同一趟。
+        activity = strava_activity()
+        record = garmin_record(distance_km=10.83)  # 差 797 米
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [record])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activity_id"], 101)
+
+    def test_same_day_two_activities_picks_closest(self):
+        # 同一天两条活动都在放宽窗口内：开始时间更近的那条赢。
+        activity = strava_activity()
+        later = garmin_record(activity_id=101, start_local="2026-12-02 22:05:27",
+                              distance_km=10.03, type_key="cycling")
+        nearer = garmin_record(activity_id=102, start_local="2026-12-02 21:55:27",
+                               distance_km=10.83, type_key="cycling")
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [later, nearer])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activity_id"], 102)
+
+    def test_start_and_distance_both_outside_windows(self):
+        # 开始差 31 分钟、距离差 1167 米：两项都超标，不匹配。
+        activity = strava_activity()
+        record = garmin_record(start_local="2026-12-02 22:26:27",
+                               distance_km=11.2)
         self.assertIsNone(title_sync.match_garmin_activity(
             {"start": title_sync.strava_start(activity),
              "distance_m": activity["distance"],
              "garmin_type": "cycling"}, [record]))
 
-    def test_distance_outside_tolerance(self):
+    def test_different_day_no_match(self):
+        # 同一时刻、同一距离，但不是同一天：不匹配。
         activity = strava_activity()
-        record = garmin_record(distance_km=10.09)  # 差 57 米
+        record = garmin_record(start_local="2026-12-03 21:55:27")
         self.assertIsNone(title_sync.match_garmin_activity(
             {"start": title_sync.strava_start(activity),
              "distance_m": activity["distance"],

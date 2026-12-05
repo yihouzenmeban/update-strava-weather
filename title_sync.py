@@ -6,7 +6,8 @@
 
 对应关系：Strava 的 external_id 是 garmin_ping_xxx 设备号、不是佳明活动 id，
 所以 Strava→佳明只能靠开始时间 + 距离匹配（实测：开始时间分秒不差，
-距离偏差约 3 米；容差开始 ±60 秒、距离 ±50 米）。类型不再是匹配条件：
+距离偏差约 3 米；放宽后同一天、且开始时间差 ≤30 分钟或距离差 ≤1000 米
+即算同一趟）。类型不再是匹配条件：
 两边分类口径不同是常态（例如 Strava TrailRun 对佳明 hiking、Run 对
 trail_running）；类型只在多个候选时作优先参考。
 
@@ -41,8 +42,11 @@ ROOT = Path(__file__).resolve().parent
 LOCAL_TZ = ZoneInfo("Asia/Shanghai")
 PENDING_FILENAME = ".strava_title_pending.json"
 PENDING_MAX_AGE_SECONDS = 36 * 3600  # 只记 36 小时内新活动
-START_TOL_S = 60
-DIST_TOL_M = 50
+# 标题同步匹配窗口（2026-12-05 放宽）：同一天，且开始时间差 ≤1800 秒
+# 或距离差 ≤1000 米。两项是“或”关系：手表漏记一段、或两边计时差几分钟，
+# 仍是同一趟。时间/距离差得特别大的（几十分钟且几公里）仍不自动匹配。
+START_WINDOW_S = 1800
+DIST_WINDOW_M = 1000
 VERIFY_ATTEMPTS = 3
 VERIFY_DELAY_S = 5
 TITLE_STRIP_EMOJIS = WEATHER_EMOJIS + ("🌥️",)
@@ -199,9 +203,11 @@ def normalize_garmin_record(record):
 
 
 def match_garmin_activity(strava, records):
-    """按开始时间 + 距离匹配佳明活动，不再要求类型一致。
+    """按同一天 +（开始时间或距离）匹配佳明活动，不再要求类型一致。
     strava = {"start": aware datetime, "distance_m": float,
-              "garmin_type": str|None}。garmin_type 只作多个候选时的优先参考：
+              "garmin_type": str|None}。命中条件：开始时间的本地日期相同
+    （两边都是北京时间墙钟，直接比 .date()），且开始时间差 ≤1800 秒
+    或距离差 ≤1000 米。garmin_type 只作多个候选时的优先参考：
     类型一致的排在前面；没有类型一致的、或类型未知，也不影响匹配。
     返回命中的原始记录；无候选、或前两名完全平局（无法区分）返回 None。"""
     start = strava.get("start")
@@ -214,9 +220,11 @@ def match_garmin_activity(strava, records):
         normalized = normalize_garmin_record(record)
         if normalized is None:
             continue
+        if normalized["start"].date() != start.date():
+            continue
         start_delta = abs((normalized["start"] - start).total_seconds())
         dist_delta = abs(normalized["distance_m"] - float(distance_m))
-        if start_delta <= START_TOL_S and dist_delta <= DIST_TOL_M:
+        if start_delta <= START_WINDOW_S or dist_delta <= DIST_WINDOW_M:
             type_mismatch = 0 if (garmin_type
                                  and normalized["type"] == garmin_type) else 1
             candidates.append((type_mismatch, start_delta, dist_delta, record))
