@@ -5,8 +5,10 @@
 佳明活动名；只改活动名，不动其它字段。
 
 对应关系：Strava 的 external_id 是 garmin_ping_xxx 设备号、不是佳明活动 id，
-所以 Strava→佳明只能靠开始时间 + 距离 + 类型匹配（实测：开始时间分秒不差，
-距离偏差约 3 米；容差开始 ±60 秒、距离 ±50 米）。
+所以 Strava→佳明只能靠开始时间 + 距离匹配（实测：开始时间分秒不差，
+距离偏差约 3 米；容差开始 ±60 秒、距离 ±50 米）。类型不再是匹配条件：
+两边分类口径不同是常态（例如 Strava TrailRun 对佳明 hiking、Run 对
+trail_running）；类型只在多个候选时作优先参考。
 
 两个入口：
 - 本模块直接运行 = 每日同步：读 .strava_title_pending.json（流水线在
@@ -197,30 +199,35 @@ def normalize_garmin_record(record):
 
 
 def match_garmin_activity(strava, records):
-    """按开始时间 + 距离 + 类型匹配佳明活动。
-    strava = {"start": aware datetime, "distance_m": float, "garmin_type": str}。
-    返回命中的原始记录；无候选、类型未知、或完全平局（无法区分）返回 None。"""
+    """按开始时间 + 距离匹配佳明活动，不再要求类型一致。
+    strava = {"start": aware datetime, "distance_m": float,
+              "garmin_type": str|None}。garmin_type 只作多个候选时的优先参考：
+    类型一致的排在前面；没有类型一致的、或类型未知，也不影响匹配。
+    返回命中的原始记录；无候选、或前两名完全平局（无法区分）返回 None。"""
     start = strava.get("start")
     distance_m = strava.get("distance_m")
     garmin_type = strava.get("garmin_type")
-    if start is None or distance_m is None or not garmin_type:
+    if start is None or distance_m is None:
         return None
     candidates = []
     for record in records or []:
         normalized = normalize_garmin_record(record)
-        if normalized is None or normalized["type"] != garmin_type:
+        if normalized is None:
             continue
         start_delta = abs((normalized["start"] - start).total_seconds())
         dist_delta = abs(normalized["distance_m"] - float(distance_m))
         if start_delta <= START_TOL_S and dist_delta <= DIST_TOL_M:
-            candidates.append((start_delta, dist_delta, record))
+            type_mismatch = 0 if (garmin_type
+                                 and normalized["type"] == garmin_type) else 1
+            candidates.append((type_mismatch, start_delta, dist_delta, record))
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     if (len(candidates) > 1 and candidates[0][0] == candidates[1][0]
-            and candidates[0][1] == candidates[1][1]):
+            and candidates[0][1] == candidates[1][1]
+            and candidates[0][2] == candidates[1][2]):
         return None
-    return candidates[0][2]
+    return candidates[0][3]
 
 
 class PendingStore:

@@ -123,13 +123,40 @@ class MatchTest(unittest.TestCase):
              "distance_m": activity["distance"],
              "garmin_type": "cycling"}, [record]))
 
-    def test_type_mismatch(self):
+    def test_type_mismatch_still_matches(self):
+        # 类型不再是匹配条件：Strava TrailRun 对佳明 hiking，开始时间与距离
+        # 都对得上（实测 283 条 no_match 都是这种情况，两边分类口径不同）。
+        activity = strava_activity(sport_type="TrailRun")
+        record = garmin_record(type_key="hiking")
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": title_sync.strava_garmin_type(activity["sport_type"])},
+            [record])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activity_id"], 101)
+
+    def test_type_match_preferred_over_mismatch(self):
+        # 两个候选开始时间与距离都一样，类型一致的优先。
         activity = strava_activity()
-        record = garmin_record(type_key="running")
+        matching = garmin_record(activity_id=101, type_key="cycling")
+        other = garmin_record(activity_id=102, type_key="running")
+        matched = title_sync.match_garmin_activity(
+            {"start": title_sync.strava_start(activity),
+             "distance_m": activity["distance"],
+             "garmin_type": "cycling"}, [other, matching])
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["activity_id"], 101)
+
+    def test_type_mismatch_tie_is_ambiguous(self):
+        # 两个候选开始时间与距离都一样、类型都不一致，无法区分。
+        activity = strava_activity()
+        first = garmin_record(activity_id=101, type_key="running")
+        second = garmin_record(activity_id=102, type_key="hiking")
         self.assertIsNone(title_sync.match_garmin_activity(
             {"start": title_sync.strava_start(activity),
              "distance_m": activity["distance"],
-             "garmin_type": "cycling"}, [record]))
+             "garmin_type": "cycling"}, [first, second]))
 
     def test_ambiguous_two_candidates(self):
         activity = strava_activity()
@@ -275,6 +302,15 @@ class SyncOneTest(unittest.TestCase):
         outcome = title_sync.sync_one(strava_activity(name="晚间骑行 🌙"), com, None)
         self.assertEqual(outcome["status"], "renamed")
         self.assertEqual(outcome["cn"], "unconfigured")
+
+    def test_renames_when_type_differs(self):
+        # sync_one 一层：Strava TrailRun 对佳明 hiking，时间距离都对得上就改名。
+        com = FakeGarminClient([garmin_record(type_key="hiking")])
+        cn = FakeGarminClient([])
+        outcome = title_sync.sync_one(
+            strava_activity(name="白云山 ☁️", sport_type="TrailRun"), com, cn)
+        self.assertEqual(outcome["status"], "renamed")
+        self.assertEqual(com.renames, [("101", "白云山")])
 
     def test_dry_run_does_not_rename(self):
         com = FakeGarminClient([garmin_record()])
