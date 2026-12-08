@@ -1042,58 +1042,6 @@ class WeatherMathTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
 
-    def test_weather_proxy_failure_falls_back_to_direct(self):
-        module = self.load_module()
-        start = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)).replace(hour=0, minute=0, second=0, microsecond=0)
-        activity = {"start_date": start.isoformat(), "start_date_local": start.strftime("%Y-%m-%dT08:00:00Z"), "moving_time": 900}
-        series = {"time": [start.timestamp(), start.timestamp() + 900],
-                  "temperature_2m": [20, 20], "apparent_temperature": [20, 20],
-                  "relative_humidity_2m": [60, 60], "wind_speed_10m": [3, 3], "weather_code": [0, 0]}
-        config = module.load_config(module.ROOT)
-        config["weather"]["proxy_url"] = "http://127.0.0.1:7890"
-        calls = []
-        built = []
-        real_build_opener = module.urllib.request.build_opener
-
-        def build_opener(*handlers):
-            built.append(handlers)
-            return real_build_opener(*handlers)
-
-        def urlopen(request, timeout=None):
-            calls.append(request)
-            if len(calls) == 1:
-                raise urllib.error.URLError("proxy down")
-            return io.StringIO(json.dumps({"hourly": series}))
-
-        with patch.object(module, "load_config", return_value=config), \
-                patch.object(module.urllib.request, "build_opener", side_effect=build_opener), \
-                patch.object(module.urllib.request, "urlopen", side_effect=urlopen):
-            self.assertEqual(module.weather_annotation(activity, (39.9, 116.4))[0], "🌞")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(len(built), 2)
-        proxy_handlers = [h for h in built[0] if isinstance(h, module.urllib.request.ProxyHandler)]
-        self.assertEqual(len(proxy_handlers), 1)
-        self.assertEqual(proxy_handlers[0].proxies.get("https"), "http://127.0.0.1:7890")
-        self.assertEqual(built[1], ())
-
-    def test_weather_proxy_and_direct_both_failing_raises_sync_error(self):
-        module = self.load_module()
-        start = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)).replace(hour=0, minute=0, second=0, microsecond=0)
-        activity = {"start_date": start.isoformat(), "start_date_local": start.strftime("%Y-%m-%dT08:00:00Z"), "moving_time": 900}
-        config = module.load_config(module.ROOT)
-        config["weather"]["proxy_url"] = "http://127.0.0.1:7890"
-        calls = []
-
-        def urlopen(request, timeout=None):
-            calls.append(request)
-            raise urllib.error.URLError("network down")
-
-        with patch.object(module, "load_config", return_value=config), \
-                patch.object(module.urllib.request, "urlopen", side_effect=urlopen):
-            with self.assertRaises(module.SyncError):
-                module.weather_annotation(activity, (39.9, 116.4))
-        self.assertEqual(len(calls), 2)
-
     def test_completed_records_are_saved_before_next_activity_starts(self):
         module = self.load_module()
         with tempfile.TemporaryDirectory(prefix="strava-state-") as directory:

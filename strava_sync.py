@@ -226,9 +226,23 @@ def weather_annotation(activity, location, template=None):
         raise SyncError("活动缺少有效的 start_date、start_date_local 或 moving_time") from None
     start, end = start_date.timestamp(), start_date.timestamp() + duration
     url, key = weather_url(*location, start, end)
-    config = load_config(ROOT)
-    payload = fetch_weather_payload(url, config["http"]["weather_timeout_seconds"],
-                                    config["weather"]["proxy_url"])
+    payload = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(url, timeout=load_config(ROOT)["http"]["weather_timeout_seconds"]) as response:
+                payload = json.load(response)
+            break
+        except urllib.error.HTTPError as error:
+            if error.code == 429 and attempt == 0:
+                delay = weather_retry_delay(error)
+                print(f"⏳ Open-Meteo 429，等待 {delay} 秒后重试")
+                time.sleep(delay)
+                continue
+            if error.code in (401, 403, 429):
+                raise StopBatchError(f"Open-Meteo HTTP {error.code}，停止本轮处理，待处理记录已保留") from None
+            raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
+        except (urllib.error.URLError, OSError, ValueError):
+            raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
     series = payload.get(key, {}) if isinstance(payload, dict) else {}
     if not isinstance(series, dict):
         raise SyncError("Open-Meteo 未返回有效天气序列，未记录成功")

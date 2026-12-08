@@ -14,8 +14,7 @@
   "weather": {
     "template": "温度: {t_min:.2f}°C - {t_max:.2f}°C  体感温度: {at_min:.2f}°C - {at_max:.2f}°C\n湿度: {h_min:.2f}% - {h_max:.2f}%  风速: {w_min:.2f} km/h - {w_max:.2f} km/h\nNot Powered By www.gearaut.com 🍚",
     "template_file": "",
-    "reorder_summitbag": true,
-    "proxy_url": ""
+    "reorder_summitbag": true
   },
   "map_style": {
     "enabled": true,
