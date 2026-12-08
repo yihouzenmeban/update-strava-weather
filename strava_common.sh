@@ -13,6 +13,11 @@ config_exports=$(python3 "$SCRIPT_DIR/project_config.py" shell) || exit 1
 eval "$config_exports"
 unset config_exports
 
+# Strava API 基址：默认旧址，2027-01-04 新址可用后在 config.local.json 里改一行即切换；
+# 旧址未公布停用日期，切之前先以新址实测为准。
+STRAVA_API_BASE_URL="${STRAVA_API_BASE_URL:-https://www.strava.com/api/v3}"
+STRAVA_API_BASE_URL="${STRAVA_API_BASE_URL%/}"
+
 python3 - "$TOKEN_FILE" <<'PY' || exit 1
 import os, stat, sys
 
@@ -75,7 +80,7 @@ field = "code" if grant == "authorization_code" else "refresh_token"
 sys.stdout.write(urlencode({"client_id": client_id, "client_secret": secret,
                             "grant_type": grant, field: value}))
 ' | curl -q -sS --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_REQUEST_TIMEOUT_SECONDS" -X POST \
-    "https://www.strava.com/api/v3/oauth/token" --data-binary @-
+    "${STRAVA_API_BASE_URL}/oauth/token" --data-binary @-
 }
 
 strava_curl() {
@@ -88,7 +93,7 @@ strava_curl() {
     if [[ "$prev" == "-X" ]]; then
       method="$arg"
     fi
-    if [[ "$arg" == https://www.strava.com/api/v3/* ]]; then
+    if [[ "$arg" == "${STRAVA_API_BASE_URL}"/* ]]; then
       url="$arg"
     fi
     prev="$arg"
@@ -97,7 +102,7 @@ strava_curl() {
     curl -q -sS --connect-timeout "$HTTP_CONNECT_TIMEOUT_SECONDS" --max-time "$HTTP_REQUEST_TIMEOUT_SECONDS" --header @- "$@"
   local rc=$?
   if [[ -n "$url" ]]; then
-    { python3 "$SCRIPT_DIR/api_usage.py" log "$method" "/${url#https://www.strava.com/api/v3/}" >/dev/null 2>&1; } || true
+    { python3 "$SCRIPT_DIR/api_usage.py" log "$method" "/${url#${STRAVA_API_BASE_URL}/}" >/dev/null 2>&1; } || true
   fi
   return $rc
 }

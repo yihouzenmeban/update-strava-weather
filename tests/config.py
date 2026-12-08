@@ -39,6 +39,19 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("Not Powered By www.gearaut.com 🍚", config["weather"]["template"])
         self.assertFalse(self.local.exists())
 
+    def test_api_base_url_default_is_current_host_and_exported_to_shell(self):
+        self.assertEqual(self.load()["strava"]["api_base_url"], "https://www.strava.com/api/v3")
+        shutil.copy2(ROOT / "project_config.py", self.root)
+        result = subprocess.run(["bash", "-c", 'set -e; settings=$(python3 project_config.py shell); '
+                                 'eval "$settings"; printf "%s" "$STRAVA_API_BASE_URL"'],
+                                cwd=self.root, env={}, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "https://www.strava.com/api/v3")
+
+    def test_api_base_url_override_is_accepted(self):
+        self.write({"strava": {"api_base_url": "https://api-v3.strava.com"}})
+        self.assertEqual(self.load()["strava"]["api_base_url"], "https://api-v3.strava.com")
+
     def test_partial_overrides_preserve_defaults_and_false_zero_empty_values(self):
         self.write({"weather": {"reorder_summitbag": False},
                     "webhook": {"sync_delay_seconds": 0, "hooks": []}})

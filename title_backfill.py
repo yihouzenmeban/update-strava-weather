@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import title_sync
 from title_sync import (
     DEFAULT_LOG_DIR, FAILURE_JOB_ID, FAILURE_JOB_TITLE, FAILURE_QUEUE_PATH,
-    LOCAL_TZ, GarminError, StravaRateLimit, TitleSyncError, clean_title, log,
+    LOCAL_TZ, GarminError, StravaRateLimit, TitleSyncError, activity_id_str, clean_title, log,
     strava_read_strava, sync_one,
 )
 
@@ -180,7 +180,7 @@ def run_backfill(argv=None):
         if time.time() >= deadline:
             log(f"⏱️ 本批 {args.max_minutes} 分钟用完，保存进度停", log_file)
             return False
-        strava_id = str(activity.get("id", ""))
+        strava_id = activity_id_str(activity)
         if not strava_id or strava_id in progress.done:
             return True
         state["batch_processed"] += 1

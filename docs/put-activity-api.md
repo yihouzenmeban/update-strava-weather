@@ -75,7 +75,7 @@ SCRIPT_DIR="$PWD"
 source "$SCRIPT_DIR/strava_common.sh"
 ACCESS=$(token_field access_token)
 AID=123
-strava_curl "$ACCESS" --fail -X PUT "https://www.strava.com/api/v3/activities/$AID" \
+strava_curl "$ACCESS" --fail -X PUT "${STRAVA_API_BASE_URL}/activities/$AID" \
   --data-urlencode "selected_polyline_style=gradient" --output /dev/null
 unset ACCESS
 ```

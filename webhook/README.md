@@ -39,7 +39,7 @@ Strava 新活动产生时，官方 webhook 把事件推送到你的公网回调�
 2. 确认服务可直接联网，隧道 unit 会清除代理环境变量。Muse 环境差异见 [MUSE.md](../MUSE.md)。
 3. 在仓库根目录运行 `sudo bash webhook/ensure.sh`，检查本地及公网 `/health` 输出。若 unit 丢失，可重跑恢复。修改 ngrok 或监听端点配置后，重跑会重新生成 unit；已有服务还需执行 `sudo systemctl restart strava-webhook-receiver.service strava-webhook-tunnel.service` 才会使用新的启动配置。
 4. 注册 push subscription（由部署者使用自己的应用凭据操作）：
-   `POST https://www.strava.com/api/v3/push_subscriptions`
+   `POST ${STRAVA_API_BASE_URL}/push_subscriptions`（基址取共享配置 `strava.api_base_url`，见仓库 README「配置」）
    参数：`client_id`、`client_secret`、
    `callback_url=https://你的域名<webhook.path>`（路径含起始 `/`）、
    `verify_token=`（接收器首次启动时自动写入 `config.local.json` 的 `webhook.verify_token`，不会覆盖其它字段；注册时读取该字段，不公开输出）。
@@ -52,7 +52,7 @@ Strava 新活动产生时，官方 webhook 把事件推送到你的公网回调�
 ```bash
 set +x
 set -o pipefail
-python3 - <<'PY' | curl -q -fsS --max-time 60 --output /dev/null --write-out 'HTTP %{http_code}\n' --data-binary @- https://www.strava.com/api/v3/push_subscriptions
+python3 - <<'PY' | curl -q -fsS --max-time 60 --output /dev/null --write-out 'HTTP %{http_code}\n' --data-binary @- "${STRAVA_API_BASE_URL:-https://www.strava.com/api/v3}/push_subscriptions"
 import sys
 from urllib.parse import urlencode
 from project_config import load_config

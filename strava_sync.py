@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 
 from weather_template import has_weather, load_template
 from project_config import load_config
-from title_sync import record_title_pending
+from title_sync import activity_id_str, record_title_pending
 
 
 def peak_helpers():
@@ -226,23 +226,9 @@ def weather_annotation(activity, location, template=None):
         raise SyncError("活动缺少有效的 start_date、start_date_local 或 moving_time") from None
     start, end = start_date.timestamp(), start_date.timestamp() + duration
     url, key = weather_url(*location, start, end)
-    payload = None
-    for attempt in range(2):
-        try:
-            with urllib.request.urlopen(url, timeout=load_config(ROOT)["http"]["weather_timeout_seconds"]) as response:
-                payload = json.load(response)
-            break
-        except urllib.error.HTTPError as error:
-            if error.code == 429 and attempt == 0:
-                delay = weather_retry_delay(error)
-                print(f"⏳ Open-Meteo 429，等待 {delay} 秒后重试")
-                time.sleep(delay)
-                continue
-            if error.code in (401, 403, 429):
-                raise StopBatchError(f"Open-Meteo HTTP {error.code}，停止本轮处理，待处理记录已保留") from None
-            raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
-        except (urllib.error.URLError, OSError, ValueError):
-            raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
+    config = load_config(ROOT)
+    payload = fetch_weather_payload(url, config["http"]["weather_timeout_seconds"],
+                                    config["weather"]["proxy_url"])
     series = payload.get(key, {}) if isinstance(payload, dict) else {}
     if not isinstance(series, dict):
         raise SyncError("Open-Meteo 未返回有效天气序列，未记录成功")
@@ -360,7 +346,7 @@ def process_activity(args, activity_id, activities, force=False):
         print(f"⏭️ 活动 {activity_id} 已处理，跳过详情和天气查询")
         return None
     activity = read_strava("get", activity_id)
-    if not isinstance(activity, dict) or str(activity.get("id")) != activity_id:
+    if not isinstance(activity, dict) or activity_id_str(activity) != activity_id:
         raise SyncError("Strava 返回的活动与请求 ID 不一致")
     if activity.get("trainer") or str(activity.get("sport_type", "")).startswith("Virtual"):
         print(f"⏭️ 活动 {activity_id} 为室内活动，跳过")
@@ -463,7 +449,7 @@ def discover(args, state, state_path, now, usage=None):
             raise SyncError("Strava 活动列表格式无效")
         ids = []
         for activity in batch:
-            activity_id = str(activity.get("id", "")) if isinstance(activity, dict) else ""
+            activity_id = activity_id_str(activity) if isinstance(activity, dict) else ""
             if not re.fullmatch(r"[1-9][0-9]*", activity_id):
                 raise SyncError("Strava 活动列表包含无效 ID，扫描进度未推进")
             ids.append(activity_id)

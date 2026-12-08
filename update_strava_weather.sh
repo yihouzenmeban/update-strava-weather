@@ -103,7 +103,7 @@ do_read() (
       ;;
   esac
 
-  strava_request GET "https://www.strava.com/api/v3/${endpoint}"
+  strava_request GET "${STRAVA_API_BASE_URL}/${endpoint}"
 )
 
 # 更新活动：拉取当前 name/description，去掉旧天气标注，追加新天气后 PUT
@@ -124,7 +124,7 @@ do_update() (
   else
     echo "→ 拉取活动 $ACTIVITY_ID 当前内容..."
     code=$(strava_curl "$access" -o "$work_dir/activity.json" -w "%{http_code}" \
-      "https://www.strava.com/api/v3/activities/${ACTIVITY_ID}") || die "Strava API 网络请求失败"
+      "${STRAVA_API_BASE_URL}/activities/${ACTIVITY_ID}") || die "Strava API 网络请求失败"
     check_api_status "$code"
   fi
 
@@ -148,7 +148,7 @@ do_update() (
   # 4) PUT 更新
   echo "→ 正在更新活动 $ACTIVITY_ID ..."
   code=$(strava_curl "$access" -o "$work_dir/response.json" -w "%{http_code}" \
-    -X PUT "https://www.strava.com/api/v3/activities/${ACTIVITY_ID}" \
+    -X PUT "${STRAVA_API_BASE_URL}/activities/${ACTIVITY_ID}" \
     -H "Content-Type: application/json; charset=utf-8" \
     --data-binary "@${body_file}") || die "Strava API 网络请求失败"
   check_api_status "$code"
@@ -157,7 +157,7 @@ do_update() (
   python3 - "$work_dir/response.json" "$ACTIVITY_ID" <<'PY'
 import json, sys
 d=json.load(open(sys.argv[1]))
-if str(d.get("id")) == sys.argv[2]:
+if (d.get("id_str") or str(d.get("id"))) == sys.argv[2]:
     print("✅ 更新成功")
     print("  name       :",d.get("name"))
     print("  description:",d.get("description"))

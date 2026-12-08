@@ -63,7 +63,9 @@ def main(argv):
     except (OSError, ValueError):
         print("❌ 无法读取有效活动数据", file=sys.stderr)
         return 1
-    if not isinstance(activity, dict) or str(activity.get("id")) != activity_id:
+    # ID 比对优先用 id_str（Strava 2026-11-13 起提供，供处理不了 64 位整数的应用使用），
+    # 缺失时回落到数字 ID 的字符串形式。
+    if not isinstance(activity, dict) or (activity.get("id_str") or str(activity.get("id"))) != activity_id:
         print("❌ 活动 ID 与目标不一致或数据无效", file=sys.stderr)
         return 1
 

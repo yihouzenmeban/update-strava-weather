@@ -47,6 +47,8 @@ from api_usage import UsageTracker
 
 config = load_config()
 settings = config["reorder"]
+# Strava API 基址走共享配置；新址 2027-01-04 可用后改 config.local.json 一行即切换。
+api_base = config["strava"]["api_base_url"].rstrip("/")
 
 try:
     template = load_template(os.environ.get("WEATHER_TEMPLATE_FILE"))
@@ -96,7 +98,7 @@ print("→ 拉取活动列表...", flush=True)
 trails = []
 page = 1
 while True:
-    batch = req("GET", f"https://www.strava.com/api/v3/athlete/activities?per_page={settings['page_size']}&page={page}")
+    batch = req("GET", f"{api_base}/athlete/activities?per_page={settings['page_size']}&page={page}")
     if not batch:
         break
     trails.extend(a for a in batch if a.get("sport_type") == "TrailRun")
@@ -110,7 +112,7 @@ print(f"→ 共 {len(trails)} 条越野跑活动，逐条拉取描述...", flush
 changes = []  # [{id, name, before, after}]
 for i, a in enumerate(trails, 1):
     aid = a["id"]
-    detail = req("GET", f"https://www.strava.com/api/v3/activities/{aid}")
+    detail = req("GET", f"{api_base}/activities/{aid}")
     time.sleep(settings["request_interval_milliseconds"] / 1000)
     if not detail:
         continue
@@ -149,7 +151,7 @@ print(f"\n→ 开始写入 {len(changes)} 条...", flush=True)
 ok = 0
 for c in changes:
     body = json.dumps({"description": c["after"]}, ensure_ascii=False)
-    res = req("PUT", f"https://www.strava.com/api/v3/activities/{c['id']}", data=body)
+    res = req("PUT", f"{api_base}/activities/{c['id']}", data=body)
     if res and "id" in res:
         ok += 1
         print(f"  ✅ {c['id']} {c['name']}", flush=True)

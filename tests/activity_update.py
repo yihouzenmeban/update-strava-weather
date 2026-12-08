@@ -2,12 +2,15 @@
 """Exercise activity field calculation without HTTP, files or environment settings."""
 
 import copy
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from activity_update import IndoorActivity, build_updates
+from activity_update import IndoorActivity, build_updates, main
 from weather_template import WeatherTemplate
 
 
@@ -54,6 +57,23 @@ class ActivityUpdateTests(unittest.TestCase):
     def test_repeated_weather_and_peaks_produce_no_changes(self):
         self.activity.update(self.build(emoji="🌞", description="天气 20.0°C", peak_line="⛰️ 新峰 (500 m)"))
         self.assertEqual(self.build(emoji="🌞", description="天气 20.0°C", peak_line="⛰️ 新峰 (500 m)"), {})
+
+    def run_main(self, activity, activity_id):
+        with tempfile.TemporaryDirectory() as directory:
+            activity_path = Path(directory) / "activity.json"
+            body_path = Path(directory) / "body.json"
+            activity_path.write_text(json.dumps(activity, ensure_ascii=False), encoding="utf-8")
+            with patch("activity_update.load_config", return_value={"title": self.title}), \
+                    patch("activity_update.load_template", return_value=self.template):
+                return main([str(activity_path), str(body_path), activity_id])
+
+    def test_main_accepts_id_str_match(self):
+        activity = dict(self.activity, id_str="123")
+        self.assertEqual(self.run_main(activity, "123"), 0)
+
+    def test_main_rejects_id_str_mismatch(self):
+        activity = dict(self.activity, id_str="999")
+        self.assertEqual(self.run_main(activity, "123"), 1)
 
     def test_visibility_only_me_is_added_for_commute_ride(self):
         self.activity.update(sport_type="Ride", commute=True, visibility="everyone")

@@ -76,7 +76,7 @@ update-strava-weather/
 
 | 配置组 | 内容 |
 | --- | --- |
-| `strava` | 应用密钥、OAuth 等待超时、列表默认数量及令牌提前刷新时间 |
+| `strava` | 应用密钥、API 基址 `api_base_url`、OAuth 等待超时、列表默认数量及令牌提前刷新时间 |
 | `title` | 标题模板 `template`、标题更新开关 `enabled` |
 | `weather` | 模板正文 `template`、可选外部模板路径 `template_file`、山峰匹配开关 `reorder_summitbag`（沿用旧名称） |
 | `map_style` | 地图样式开关 `enabled`、有功率数据时样式 `power`、无功率数据时样式 `no_power` |
@@ -89,6 +89,12 @@ update-strava-weather/
 | `reorder` | 旧版独立文本排序脚本的分页、限流及请求间隔 |
 
 优先级：命令行参数 > 对应环境变量 > `config.local.json` > `config.default.json`。保留的配置环境变量为 `CLIENT_ID`、`CLIENT_SECRET`、`WEATHER_TEMPLATE_FILE`、`REORDER_SUMMITBAG`、`WEBHOOK_SYNC_DELAY_SECONDS`、`NGROK_DOMAIN`；其它字段通过 JSON 修改。`false`、`0` 和空数组不会被当作缺失。无效 JSON、未知字段和错误类型会报错，不会静默回退；可运行 `python3 project_config.py check` 离线校验，不输出配置值。
+
+### Strava API 基址与活动 ID
+
+- 基址 `strava.api_base_url` 默认 `https://www.strava.com/api/v3`，全部 Strava 请求（天气标注、标题同步、令牌刷新、山峰排序）都走这一处配置。Strava 官方变更日志（2026-06-01 条目）写明新基址 `https://api-v3.strava.com` 自 2027-01-04 起可用，旧址未公布停用日期。
+- 切换：2027-01-04 新址上线后，先用新址实测一次（`./update_strava_weather.sh get` 读一条活动），确认通了再在 `config.local.json` 里加一行 `"strava": {"api_base_url": "https://api-v3.strava.com"}`；旧址在官方公布停用日期前一直可用，不用抢切。
+- 活动 ID：Strava 自 2020 年起已用 64 位整数 ID（当前活动 ID 已是 11 位、超过 32 位上限，脚本一直按原样处理、无截断）；2026-11-13 官方在活动与运动员上加了字符串字段 `id_str`，供处理不了 64 位整数的应用使用。脚本在比对 ID、记进度键时优先用 `id_str`，缺失时回落到数字 ID 的字符串形式。
 
 旧版本升级时运行一次：
 

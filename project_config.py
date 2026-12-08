@@ -26,6 +26,7 @@ ENVIRONMENT = {
 }
 SHELL_FIELDS = {
     **ENVIRONMENT,
+    "STRAVA_API_BASE_URL": ("strava", "api_base_url"),
     "OAUTH_TIMEOUT_SECONDS": ("strava", "oauth_timeout_seconds"),
     "STRAVA_LIST_COUNT": ("strava", "list_count"),
     "TOKEN_REFRESH_MARGIN_SECONDS": ("strava", "token_refresh_margin_seconds"),

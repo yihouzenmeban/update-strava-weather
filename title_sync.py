@@ -268,7 +268,7 @@ class PendingStore:
                 os.unlink(temporary)
 
     def record(self, activity):
-        activity_id = str(activity.get("id", ""))
+        activity_id = activity_id_str(activity)
         if not re.fullmatch(r"[1-9][0-9]*", activity_id):
             return False
         entries = self.load()
@@ -336,6 +336,16 @@ def report_failure(path, job_id, job_title, error, attempt=3):
 
 
 # ---------------- Strava 读取（复用流水线的 shell 入口，自动刷新 token） ----------------
+
+def activity_id_str(activity):
+    """活动 ID 的规范字符串形式：Strava 2026-11-13 起在活动与运动员上加了 id_str
+    字段（官方变更日志原话：供处理不了 64 位整数的应用使用）。活动 ID 自 2020 年
+    起就是 64 位整数，本地一直按 Python 整数原样处理、无截断；这里优先用 id_str，
+    让字符串键与日志在任何环节都不依赖数值精度，缺失时回落到 str(id)。"""
+    if not isinstance(activity, dict):
+        return ""
+    return activity.get("id_str") or str(activity.get("id", ""))
+
 
 def strava_read_strava(command, activity_id=None, extra=None, arguments=()):
     """懒加载 strava_sync，避免与它互相导入。"""

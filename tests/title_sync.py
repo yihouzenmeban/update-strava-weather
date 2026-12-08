@@ -222,6 +222,27 @@ class MatchTest(unittest.TestCase):
         self.assertIsNone(title_sync.strava_garmin_type("AlpineSki"))
 
 
+class ActivityIdStrTest(unittest.TestCase):
+    def test_prefers_id_str_when_present(self):
+        self.assertEqual(title_sync.activity_id_str(
+            {"id": 25295921179, "id_str": "25295921179"}), "25295921179")
+
+    def test_falls_back_to_numeric_id(self):
+        self.assertEqual(title_sync.activity_id_str({"id": 25295921179}), "25295921179")
+
+    def test_large_id_beyond_53_bits_stays_exact_via_id_str(self):
+        big = 2 ** 63 - 1
+        self.assertEqual(title_sync.activity_id_str({"id": big, "id_str": str(big)}), str(big))
+
+    def test_record_keys_huge_id_by_id_str(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = title_sync.PendingStore(Path(directory) / "pending.json")
+            activity = strava_activity(activity_id=2 ** 63 - 1)
+            activity["id_str"] = str(2 ** 63 - 1)
+            self.assertTrue(store.record(activity))
+            self.assertEqual(set(store.load()), {str(2 ** 63 - 1)})
+
+
 class PendingStoreTest(unittest.TestCase):
     def test_record_load_remove_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
