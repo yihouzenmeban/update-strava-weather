@@ -154,8 +154,9 @@ if "/athlete/activities?" in url:
     body = [] if mode == "empty" else [activity]
 elif url.endswith("/activities/123"):
     body = dict(activity, description="原备注")
-elif url.endswith("/activities/123/streams?keys=latlng&key_by_type=true"):
-    body = {"latlng": {"data": [[39.9, 116.4], [39.91, 116.41]]}}
+elif url.endswith("/activities/123/streams?keys=latlng,altitude,time&key_by_type=true"):
+    body = {"latlng": {"data": [[39.9, 116.4], [39.91, 116.41]]},
+            "altitude": {"data": [1000, 1100]}, "time": {"data": [0, 600]}}
 else:
     raise AssertionError(f"unexpected URL: {url}")
 if status != "200":
@@ -185,6 +186,8 @@ from pathlib import Path
 assert json.loads(Path("list.json").read_text())[0]["id"] == 123
 assert json.loads(Path("activity.json").read_text())["description"] == "原备注"
 assert json.loads(Path("streams.json").read_text())["latlng"]["data"][0] == [39.9, 116.4]
+assert json.loads(Path("streams.json").read_text())["altitude"]["data"] == [1000, 1100]
+assert json.loads(Path("streams.json").read_text())["time"]["data"] == [0, 600]
 assert json.loads(Path("empty.json").read_text()) == []
 requests = [json.loads(line) for line in Path("requests.jsonl").read_text().splitlines()]
 assert requests[0]["url"].endswith("/athlete/activities?page=1&per_page=1")

@@ -35,6 +35,7 @@ class ConfigTests(unittest.TestCase):
         config = self.load()
         self.assertEqual(config["webhook"]["sync_delay_seconds"], 60)
         self.assertTrue(config["weather"]["reorder_summitbag"])
+        self.assertFalse(config["weather"]["trail_run_multipoint"])
         self.assertEqual(config["sync"]["page_size"], 50)
         self.assertIn("Not Powered By www.gearaut.com 🍚", config["weather"]["template"])
         self.assertFalse(self.local.exists())
@@ -61,6 +62,15 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["webhook"]["hooks"], [])
         self.assertEqual(config["sync"]["page_size"], 50)
         self.assertIn("{t_min:.2f}", config["weather"]["template"])
+
+    def test_trail_run_multipoint_defaults_off_and_can_be_enabled_locally(self):
+        # 仓库默认以 gearaut 为主、我方兜底；越野多点算法只在个人配置打开
+        self.assertFalse(self.load()["weather"]["trail_run_multipoint"])
+        self.write({"weather": {"trail_run_multipoint": True}})
+        self.assertTrue(self.load()["weather"]["trail_run_multipoint"])
+        self.write({"weather": {"trail_run_multipoint": "yes"}})
+        with self.assertRaisesRegex(ValueError, "trail_run_multipoint"):
+            self.load()
 
     def test_title_defaults_and_partial_customization(self):
         self.assertEqual(self.load()["title"], {"enabled": True, "template": "{title} {emoji}"})

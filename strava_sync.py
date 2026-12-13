@@ -191,10 +191,14 @@ def interval_extrema(times, values, start, end):
     return min(samples), max(samples)
 
 
-def weather_url(latitude, longitude, start, end, now=None):
+def weather_url(latitude, longitude, start, end, now=None, elevation=None):
     now = now or dt.datetime.now(dt.timezone.utc)
     parameters = {"latitude": latitude, "longitude": longitude, "timezone": "GMT",
                   "timeformat": "unixtime", "temperature_unit": "celsius", "wind_speed_unit": "kmh"}
+    if elevation is not None:
+        # 多坐标时 latitude/longitude/elevation 均为逗号分隔，Open-Meteo 返回数组；
+        # 传实际海拔让山顶温度按海拔做统计降尺度，而不是网格平均海拔。
+        parameters["elevation"] = elevation
     if start < (now - dt.timedelta(days=5)).timestamp():
         key, endpoint = "hourly", "https://archive-api.open-meteo.com/v1/archive"
         parameters.update(start_date=dt.datetime.fromtimestamp(start, dt.timezone.utc).date().isoformat(),
@@ -215,23 +219,12 @@ def coordinates(value):
     return None
 
 
-def weather_annotation(activity, location, template=None):
-    try:
-        start_date = dt.datetime.fromisoformat(activity["start_date"].replace("Z", "+00:00"))
-        local_start = dt.datetime.fromisoformat(activity["start_date_local"].replace("Z", "+00:00")).replace(tzinfo=None)
-        duration = activity["moving_time"]
-        if start_date.tzinfo is None or not numeric(duration) or duration < 0:
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise SyncError("活动缺少有效的 start_date、start_date_local 或 moving_time") from None
-    start, end = start_date.timestamp(), start_date.timestamp() + duration
-    url, key = weather_url(*location, start, end)
-    payload = None
+def fetch_weather(url):
+    """Fetch an Open-Meteo payload; 429 waits per Retry-After and retries once."""
     for attempt in range(2):
         try:
             with urllib.request.urlopen(url, timeout=load_config(ROOT)["http"]["weather_timeout_seconds"]) as response:
-                payload = json.load(response)
-            break
+                return json.load(response)
         except urllib.error.HTTPError as error:
             if error.code == 429 and attempt == 0:
                 delay = weather_retry_delay(error)
@@ -243,17 +236,21 @@ def weather_annotation(activity, location, template=None):
             raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
         except (urllib.error.URLError, OSError, ValueError):
             raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
-    series = payload.get(key, {}) if isinstance(payload, dict) else {}
-    if not isinstance(series, dict):
-        raise SyncError("Open-Meteo 未返回有效天气序列，未记录成功")
-    times = series.get("time", [])
-    ranges = {field: interval_extrema(times, series.get(field, []), start, end) for field in FIELDS}
-    first, last = max(0, bisect_right(times, start) - 1), bisect_right(times, end)
-    weather_codes = series.get("weather_code", [])
-    if (not isinstance(weather_codes, list) or len(weather_codes) != len(times)
-            or any(not numeric(code) for code in weather_codes[first:last])):
-        raise SyncError("活动时段内 weather_code 缺失")
-    codes = weather_codes[first:last]
+
+
+def activity_window(activity):
+    try:
+        start_date = dt.datetime.fromisoformat(activity["start_date"].replace("Z", "+00:00"))
+        local_start = dt.datetime.fromisoformat(activity["start_date_local"].replace("Z", "+00:00")).replace(tzinfo=None)
+        duration = activity["moving_time"]
+        if start_date.tzinfo is None or not numeric(duration) or duration < 0:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise SyncError("活动缺少有效的 start_date、start_date_local 或 moving_time") from None
+    return start_date.timestamp(), local_start, duration
+
+
+def weather_emoji(codes, ranges, local_start, duration):
     if any(code in (95, 96, 99) for code in codes):
         emoji = "⛈️"
     elif any(71 <= code <= 77 or code in (85, 86) for code in codes):
@@ -264,7 +261,8 @@ def weather_annotation(activity, location, template=None):
         emoji = "🌫️"
     else:
         local_end = local_start + dt.timedelta(seconds=duration)
-        night = duration < 12 * 3600 and all(time.hour >= 20 or time.hour < 5 for time in (local_start, local_end))
+        night = duration < 12 * 3600 and all(
+            moment.hour >= 20 or moment.hour < 5 for moment in (local_start, local_end))
         emoji = "🌙" if night else "☁️" if 3 in codes else "⛅" if 2 in codes else "🌞"
     if ranges["wind_speed_10m"][1] > 30:
         emoji += "💨"
@@ -272,6 +270,10 @@ def weather_annotation(activity, location, template=None):
         emoji += "🥵"
     if ranges["apparent_temperature"][0] < 0:
         emoji += "🥶"
+    return emoji
+
+
+def render_weather(ranges, emoji, template):
     temperature, apparent, humidity, wind = (ranges[field] for field in FIELDS)
     template = template if template is not None else load_template()
     description = template.render(dict(t_min=temperature[0], t_max=temperature[1],
@@ -279,6 +281,120 @@ def weather_annotation(activity, location, template=None):
                                        h_min=humidity[0], h_max=humidity[1],
                                        w_min=wind[0], w_max=wind[1], emoji=emoji))
     return emoji, description
+
+
+def weather_annotation(activity, location, template=None):
+    start, local_start, duration = activity_window(activity)
+    end = start + duration
+    url, key = weather_url(*location, start, end)
+    payload = fetch_weather(url)
+    series = payload.get(key, {}) if isinstance(payload, dict) else {}
+    if not isinstance(series, dict):
+        raise SyncError("Open-Meteo 未返回有效天气序列，未记录成功")
+    times = series.get("time", [])
+    ranges = {field: interval_extrema(times, series.get(field, []), start, end) for field in FIELDS}
+    first, last = max(0, bisect_right(times, start) - 1), bisect_right(times, end)
+    weather_codes = series.get("weather_code", [])
+    if (not isinstance(weather_codes, list) or len(weather_codes) != len(times)
+            or any(not numeric(code) for code in weather_codes[first:last])):
+        raise SyncError("活动时段内 weather_code 缺失")
+    emoji = weather_emoji(weather_codes[first:last], ranges, local_start, duration)
+    return render_weather(ranges, emoji, template)
+
+
+def select_trail_samples(samples):
+    """Pick trail weather points: start/end/highest/lowest plus time-even spread.
+
+    samples are (latitude, longitude, altitude, elapsed_seconds) in track order.
+    Returns [] when the track cannot support sampling; the caller then falls
+    back to the single start point.
+    """
+    usable = [sample for sample in samples if numeric(sample[3])]
+    if len(usable) < 2:
+        return []
+    total = max(sample[3] for sample in usable)
+    count = min(6, max(3, math.ceil(total / 3600) + 1)) if total > 0 else 3
+    chosen = {0, len(usable) - 1}
+    if total > 0 and count > 1:
+        for step in range(count):
+            target = total * step / (count - 1)
+            chosen.add(min(range(len(usable)), key=lambda i: abs(usable[i][3] - target)))
+    with_altitude = [i for i, sample in enumerate(usable) if numeric(sample[2])]
+    if with_altitude:
+        chosen.add(max(with_altitude, key=lambda i: usable[i][2]))
+        chosen.add(min(with_altitude, key=lambda i: usable[i][2]))
+    return [usable[i] for i in sorted(chosen)]
+
+
+def sample_series_value(times, values, moment):
+    """Interpolated numeric weather value at a moment; None when unavailable."""
+    if (not isinstance(times, list) or not isinstance(values, list)
+            or not times or len(times) != len(values)):
+        return None
+    if moment <= times[0]:
+        return values[0] if numeric(values[0]) else None
+    if moment >= times[-1]:
+        return values[-1] if numeric(values[-1]) else None
+    index = bisect_left(times, moment)
+    if times[index] == moment:
+        return values[index] if numeric(values[index]) else None
+    left, right = values[index - 1], values[index]
+    if not numeric(left) or not numeric(right):
+        return left if numeric(left) else (right if numeric(right) else None)
+    span = times[index] - times[index - 1]
+    return left + (right - left) * (moment - times[index - 1]) / span if span else left
+
+
+def sample_series_code(times, codes, moment):
+    """Nearest weather code at a moment; codes are categorical, never interpolated."""
+    if (not isinstance(times, list) or not isinstance(codes, list)
+            or not times or len(times) != len(codes)):
+        return None
+    index = bisect_left(times, moment)
+    candidates = [i for i in (index - 1, index) if 0 <= i < len(times)]
+    if not candidates:
+        return None
+    nearest = min(candidates, key=lambda i: abs(times[i] - moment))
+    return codes[nearest] if numeric(codes[nearest]) else None
+
+
+def trail_weather_annotation(activity, samples, template=None):
+    """Weather from several track points, each at the time the runner was there.
+
+    One Open-Meteo request carries every sample coordinate and altitude; ranges
+    and the emoji aggregate across samples so summit cold, ridge wind and snow
+    are represented instead of only the start point.
+    """
+    start, local_start, duration = activity_window(activity)
+    end = start + max(sample[3] for sample in samples)
+    latitudes = ",".join(str(sample[0]) for sample in samples)
+    longitudes = ",".join(str(sample[1]) for sample in samples)
+    elevation = (",".join(str(sample[2]) for sample in samples)
+                 if all(numeric(sample[2]) for sample in samples) else None)
+    url, key = weather_url(latitudes, longitudes, start, end, elevation=elevation)
+    payload = fetch_weather(url)
+    if not isinstance(payload, list) or len(payload) != len(samples):
+        raise SyncError("Open-Meteo 未返回有效天气序列，未记录成功")
+    collected = {field: [] for field in FIELDS}
+    codes = []
+    for sample, location in zip(samples, payload):
+        series = location.get(key, {}) if isinstance(location, dict) else {}
+        if not isinstance(series, dict):
+            continue
+        times = series.get("time", [])
+        moment = start + sample[3]
+        for field in FIELDS:
+            value = sample_series_value(times, series.get(field, []), moment)
+            if value is not None:
+                collected[field].append(value)
+        code = sample_series_code(times, series.get("weather_code", []), moment)
+        if code is not None:
+            codes.append(code)
+    if any(not collected[field] for field in FIELDS) or not codes:
+        raise SyncError("Open-Meteo 未返回有效天气序列，未记录成功")
+    ranges = {field: (min(collected[field]), max(collected[field])) for field in FIELDS}
+    emoji = weather_emoji(codes, ranges, local_start, duration)
+    return render_weather(ranges, emoji, template)
 
 
 def update_activity(args, activity, emoji="", description="", peak_line="", reorder_only=False,
@@ -304,16 +420,45 @@ def update_activity(args, activity, emoji="", description="", peak_line="", reor
     return {0: "updated", 2: "indoor", 3: "existing"}[result.returncode]
 
 
-def get_track_points(activity_id):
-    """Fetch full GPS track from the streams API. Returns [(lat, lon)] or []."""
-    streams = read_strava("streams", activity_id, allow_missing=True)
+def get_streams(activity_id, multipoint=False):
+    keys = "latlng,altitude,time" if multipoint else "latlng"
+    streams = read_strava("streams", activity_id, allow_missing=True,
+                          extra={"STRAVA_STREAM_KEYS": keys})
     if not isinstance(streams, dict):
         raise SyncError("Strava 坐标流格式无效")
-    stream = streams.get("latlng") or {}
-    points = (stream.get("data") or []) if isinstance(stream, dict) else []
-    if not isinstance(points, list):
+    return streams
+
+
+def stream_data(streams, key):
+    stream = streams.get(key) or {}
+    data = (stream.get("data") or []) if isinstance(stream, dict) else []
+    if not isinstance(data, list):
         raise SyncError("Strava 坐标流格式无效")
-    return [tuple(point) for point in points if coordinates(point)]
+    return data
+
+
+def track_coordinates(streams):
+    return [tuple(point) for point in stream_data(streams, "latlng") if coordinates(point)]
+
+
+def get_track_points(activity_id):
+    """Fetch full GPS track from the streams API. Returns [(lat, lon)] or []."""
+    return track_coordinates(get_streams(activity_id))
+
+
+def trail_track_samples(streams):
+    """Aligned (latitude, longitude, altitude, elapsed) for valid GPS points."""
+    altitude = stream_data(streams, "altitude")
+    elapsed = stream_data(streams, "time")
+    samples = []
+    for index, point in enumerate(stream_data(streams, "latlng")):
+        coord = coordinates(point)
+        if coord is None:
+            continue
+        samples.append((coord[0], coord[1],
+                        altitude[index] if index < len(altitude) and numeric(altitude[index]) else None,
+                        elapsed[index] if index < len(elapsed) and numeric(elapsed[index]) else None))
+    return samples
 
 
 def compute_peak_line(activity_id, activity, get_points=None):
@@ -365,21 +510,27 @@ def process_activity(args, activity_id, activities, force=False):
     if activity.get("trainer") or str(activity.get("sport_type", "")).startswith("Virtual"):
         print(f"⏭️ 活动 {activity_id} 为室内活动，跳过")
         return "indoor"
-    points, track_error = None, None
+    streams_cache, streams_error = None, None
+
+    def activity_streams():
+        nonlocal streams_cache, streams_error
+        if streams_error is not None:
+            raise streams_error
+        if streams_cache is None:
+            try:
+                streams_cache = get_streams(
+                    activity_id, getattr(args, "trail_run_multipoint", False))
+            except (SyncError, OSError, ValueError) as error:
+                streams_error = error
+                raise
+        return streams_cache
 
     def track_points():
-        nonlocal points, track_error
-        if track_error is not None:
-            raise track_error
-        if points is None:
-            try:
-                points = get_track_points(activity_id)
-            except (SyncError, OSError, ValueError) as error:
-                track_error = error
-                raise
-        return points
+        return track_coordinates(activity_streams())
 
-    # Cache successful and failed track reads for both consumers in this activity.
+    # Cache successful and failed track reads for every consumer in this activity:
+    # peak matching and the location fallback use coordinates, trail weather
+    # additionally uses altitude and elapsed time from the same streams request.
     peak_line = compute_peak_line(activity_id, activity, track_points) if args.reorder_summitbag else ""
     # 通勤步：≤10km 的非通勤骑行攒通勤+静音改动（VirtualRide 在上方按室内跳过，不到这里）
     commute_fix = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
@@ -395,9 +546,15 @@ def process_activity(args, activity_id, activities, force=False):
                       and (activity.get("commute") or commute_fix)
                       and activity.get("visibility") != "only_me")
     map_style = map_style_for(args, activity)
-    if not force and has_weather(activity.get("description"), args.weather_template):
+    # 越野多点算法是可选配置（weather.trail_run_multipoint，默认关）：
+    # 关着时越野跑与其它活动一致，gearaut 主写、我方单点兜底；
+    # 打开时才沿轨迹多点采样并覆盖 gearaut 的起点天气。
+    is_trail = (str(activity.get("sport_type", "")) == "TrailRun"
+                and getattr(args, "trail_run_multipoint", False))
+    if not force and not is_trail and has_weather(activity.get("description"), args.weather_template):
         # 天气已由 gearaut 或我方写好（我方是兜底）：天气步跳过，
-        # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing
+        # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing。
+        # 打开越野多点开关的 TrailRun 不走这里，走下方 else 分支重算替换。
         status = update_activity(args, activity, peak_line=peak_line, reorder_only=True,
                                  map_style=map_style, commute_fix=commute_fix,
                                  visibility_fix=visibility_fix)
@@ -406,13 +563,25 @@ def process_activity(args, activity_id, activities, force=False):
             record_title_pending(activity, args.dry_run, root=ROOT)
             return None if cached else "existing"
     else:
-        location = coordinates([args.latitude, args.longitude]) if args.latitude is not None else coordinates(activity.get("start_latlng"))
-        if location is None:
-            location = next(iter(track_points()), None)
-        if location is None:
-            raise SyncError(f"活动 {activity_id} 无有效 GPS 坐标，请提供 --latitude 和 --longitude 后重试")
-        emoji, description = weather_annotation(activity, location, args.weather_template)
-        # 无天气：天气块与山峰、地图样式、通勤、可见性改动同一次 PUT 写入
+        emoji = description = None
+        if is_trail and args.latitude is None:
+            # 越野跑沿轨迹多点采样（起点/终点/最高/最低点加按时间均匀点），
+            # 每点取到达时刻的天气。轨迹不可用时退回起点单点，仍覆盖 gearaut。
+            try:
+                samples = select_trail_samples(trail_track_samples(activity_streams()))
+            except (SyncError, OSError, ValueError):
+                samples = []
+            if samples:
+                emoji, description = trail_weather_annotation(activity, samples, args.weather_template)
+        if emoji is None:
+            location = coordinates([args.latitude, args.longitude]) if args.latitude is not None else coordinates(activity.get("start_latlng"))
+            if location is None:
+                location = next(iter(track_points()), None)
+            if location is None:
+                raise SyncError(f"活动 {activity_id} 无有效 GPS 坐标，请提供 --latitude 和 --longitude 后重试")
+            emoji, description = weather_annotation(activity, location, args.weather_template)
+        # 天气块与山峰、地图样式、通勤、可见性改动同一次 PUT 写入；
+        # 旧天气块（gearaut 或我方）在拼装时被替换，手写备注保留。
         status = update_activity(args, activity, emoji, description, peak_line=peak_line,
                                  map_style=map_style, commute_fix=commute_fix,
                                  visibility_fix=visibility_fix)
@@ -513,6 +682,7 @@ def parse_args():
     args = parser.parse_args()
     args.lookback_days = config["sync"]["lookback_days"]
     args.map_style = config["map_style"]
+    args.trail_run_multipoint = config["weather"]["trail_run_multipoint"]
     args.dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1"
     if args.template is not None and not args.template.strip():
         parser.error("--template 必须指定天气模板文件路径")

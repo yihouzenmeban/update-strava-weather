@@ -32,7 +32,7 @@
 #   ./update_strava_weather.sh list [数量]（默认 1）
 #     可用 STRAVA_PAGE / STRAVA_AFTER / STRAVA_BEFORE 指定页码和 Unix 时间戳范围
 #   ACTIVITY_ID=xxx ./update_strava_weather.sh get
-#   ACTIVITY_ID=xxx ./update_strava_weather.sh streams（坐标流）
+#   ACTIVITY_ID=xxx ./update_strava_weather.sh streams（坐标、海拔、时间流）
 
 set +x
 set -euo pipefail
@@ -99,7 +99,13 @@ do_read() (
     get|streams)
       [[ "${ACTIVITY_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "请通过环境变量 ACTIVITY_ID 指定有效的活动 ID（正整数）"
       endpoint="activities/${ACTIVITY_ID}"
-      [[ "$1" != "streams" ]] || endpoint+="/streams?keys=latlng&key_by_type=true"
+      if [[ "$1" == "streams" ]]; then
+        # sync 按越野多点开关决定是否带海拔/时间流；手动 streams 默认三流全拉
+        local stream_keys="${STRAVA_STREAM_KEYS:-latlng,altitude,time}"
+        [[ "$stream_keys" == "latlng" || "$stream_keys" == "latlng,altitude,time" ]] \
+          || die "STRAVA_STREAM_KEYS 无效"
+        endpoint+="/streams?keys=${stream_keys}&key_by_type=true"
+      fi
       ;;
   esac
 
