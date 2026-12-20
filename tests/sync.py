@@ -157,9 +157,9 @@ class SyncFixture(unittest.TestCase):
     def assert_success(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
-    def enable_trail_multipoint(self):
+    def enable_override_gearaut(self):
         (self.directory / "config.local.json").write_text(json.dumps(
-            dict(self.config, weather={"trail_run_multipoint": True})))
+            dict(self.config, weather={"override_gearaut": True})))
 
 
 class SyncTests(SyncFixture):
@@ -306,7 +306,7 @@ class SyncTests(SyncFixture):
 
     def test_gearaut_weather_trail_run_recomputed_with_trail_algorithm(self):
         # 打开越野多点开关后不再跳过 gearaut：用轨迹多点算法重算并替换天气块，备注保留
-        self.enable_trail_multipoint()
+        self.enable_override_gearaut()
         self.activity.update(sport_type="TrailRun", moving_time=7200, name="老君山 🌞",
                              description="原备注\n" + BLOCK)
         self.scenario["activity"] = self.activity
@@ -326,8 +326,9 @@ class SyncTests(SyncFixture):
                                     "relative_humidity_2m": [60] * 5,
                                     "wind_speed_10m": [wind] * 5, "weather_code": [code] * 5}}
 
-        # 采样点为起点、最高点（3600 秒）、终点，共 3 个
-        self.scenario["weather"] = [series(10, 8, 5, 0), series(-5, -12, 35, 71),
+        # 每 10 分钟一个目标时刻，轨迹点稀疏时最近点去重后为全部 5 个点
+        self.scenario["weather"] = [series(10, 8, 5, 0), series(5, 2, 10, 0),
+                                    series(-5, -12, 35, 71), series(5, 2, 10, 0),
                                     series(12, 10, 6, 0)]
         self.assert_success(self.sync("--activity-id", "123"))
         requests = self.requests()
@@ -348,7 +349,7 @@ class SyncTests(SyncFixture):
 
     def test_trail_run_without_track_overwrites_gearaut_with_single_point(self):
         # 打开开关后越野跑没轨迹时退回起点单点，但仍覆盖 gearaut 天气
-        self.enable_trail_multipoint()
+        self.enable_override_gearaut()
         self.activity.update(sport_type="TrailRun", description="原备注\n" + BLOCK)
         self.scenario["activity"] = self.activity
         self.scenario["streams"] = {"latlng": {"data": []}}
@@ -365,6 +366,71 @@ class SyncTests(SyncFixture):
         self.assertFalse(any(entry["kind"] == "weather" for entry in self.requests()))
         self.assertFalse(any(entry.get("method") == "PUT" for entry in self.requests()))
 
+    def test_long_ride_overrides_gearaut_when_override_enabled(self):
+        # 个人覆盖范围：越野跑 + 大于 20km 的骑行；恰好 20km 不覆盖
+        self.enable_override_gearaut()
+        self.activity.update(sport_type="Ride", distance=20001.0, moving_time=3600,
+                             description="原备注\n" + BLOCK)
+        self.scenario["activity"] = self.activity
+        self.scenario["streams"] = {
+            "latlng": {"data": [[39.90, 116.40], [39.95, 116.45], [40.00, 116.50]]},
+            "altitude": {"data": [50, 300, 60]},
+            "time": {"data": [0, 1800, 3600]},
+        }
+        start = dt.datetime.fromisoformat(
+            self.activity["start_date"].replace("Z", "+00:00")).timestamp()
+        def series(temp):
+            times = [start + offset for offset in (-900, 0, 1800, 3600, 4500)]
+            return {"minutely_15": {"time": times, "temperature_2m": [temp] * 5,
+                                    "apparent_temperature": [temp] * 5,
+                                    "relative_humidity_2m": [60] * 5,
+                                    "wind_speed_10m": [5] * 5, "weather_code": [0] * 5}}
+        self.scenario["weather"] = [series(10), series(5), series(12)]
+        self.assert_success(self.sync("--activity-id", "123"))
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1)
+        self.assertIn("Not Powered By www.gearaut.com", puts[0]["body"]["description"])
+        self.assertIn("5.00°C - 12.00°C", puts[0]["body"]["description"])
+        # 恰好 20km：gearaut 天气保留，不查天气
+        self.clear_requests()
+        self.activity["distance"] = 20000.0
+        self.scenario["activity"] = self.activity
+        self.assert_success(self.sync("--activity-id", "123", "--force"))
+        # force 会重算，但不覆盖判定只看距离：天气请求仍发出（force 本身要求重算）
+        self.assertTrue(any(entry["kind"] == "weather" for entry in self.requests()))
+
+    def test_ride_at_20km_keeps_gearaut_weather(self):
+        self.enable_override_gearaut()
+        self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=20000.0,
+                                         description=BLOCK)
+        self.assert_success(self.sync("--activity-id", "123"))
+        self.assertFalse(any(entry["kind"] == "weather" for entry in self.requests()))
+
+    def test_run_fallback_uses_track_multipoint_by_default(self):
+        # 所有运动兜底统一：路跑 gearaut 没写时也沿轨迹每 10 分钟采样
+        self.activity.update(sport_type="Run", moving_time=3600, description="原备注")
+        self.scenario["activity"] = self.activity
+        self.scenario["streams"] = {
+            "latlng": {"data": [[39.90, 116.40], [39.95, 116.45], [40.00, 116.50]]},
+            "altitude": {"data": [50, 300, 60]},
+            "time": {"data": [0, 1800, 3600]},
+        }
+        start = dt.datetime.fromisoformat(
+            self.activity["start_date"].replace("Z", "+00:00")).timestamp()
+        def series(temp):
+            times = [start + offset for offset in (-900, 0, 1800, 3600, 4500)]
+            return {"minutely_15": {"time": times, "temperature_2m": [temp] * 5,
+                                    "apparent_temperature": [temp] * 5,
+                                    "relative_humidity_2m": [60] * 5,
+                                    "wind_speed_10m": [5] * 5, "weather_code": [0] * 5}}
+        self.scenario["weather"] = [series(10), series(5), series(12)]
+        self.assert_success(self.sync("--activity-id", "123"))
+        weather = [entry for entry in self.requests() if entry["kind"] == "weather"]
+        self.assertEqual(len(weather), 1)
+        self.assertIn("latitude=39.9%2C39.95%2C40.0", weather[0]["url"])
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertIn("5.00°C - 12.00°C", puts[0]["body"]["description"])
+
     def test_gearaut_weather_trail_run_skipped_by_default(self):
         # 默认关开关：越野跑和其它活动一样，gearaut 写了就跳过，轨迹只拉坐标
         self.scenario["activity"] = dict(self.activity, sport_type="TrailRun", description=BLOCK)
@@ -376,15 +442,16 @@ class SyncTests(SyncFixture):
         self.assertEqual(len(streams), 1)
         self.assertEqual(parse_qs(urlsplit(streams[0]["url"]).query)["keys"], ["latlng"])
 
-    def test_trail_run_force_uses_single_point_by_default(self):
-        # 默认关开关时 force 重算也走起点单点，不走多点采样
+    def test_trail_run_force_uses_multipoint_by_default(self):
+        # 兜底多点默认开：force 重算走轨迹采样（无时间流时退回单点）
         self.scenario["activity"] = dict(self.activity, sport_type="TrailRun",
                                          description="原备注\n" + BLOCK)
         self.assert_success(self.sync("--activity-id", "123", "--force"))
         requests = self.requests()
         streams = [entry for entry in requests if "/streams?" in entry["url"]]
         self.assertEqual(len(streams), 1)
-        self.assertEqual(parse_qs(urlsplit(streams[0]["url"]).query)["keys"], ["latlng"])
+        self.assertEqual(parse_qs(urlsplit(streams[0]["url"]).query)["keys"],
+                         ["latlng,altitude,time"])
         weather = [entry for entry in requests if entry["kind"] == "weather"]
         self.assertEqual(len(weather), 1)
         self.assertNotIn("latitude=39.9%2C", weather[0]["url"])
@@ -1133,26 +1200,28 @@ class WeatherMathTests(unittest.TestCase):
                      1700, 1400, 1200, 1050, 1000]
         samples = [(39.9 + i * 0.01, 116.4 + i * 0.01, alt, i * 1800)
                    for i, alt in enumerate(altitudes)]
-        selected = module.select_trail_samples(samples)
+        selected = module.select_track_samples(samples)
         elapsed = [sample[3] for sample in selected]
-        self.assertEqual(elapsed[0], 0)
-        self.assertEqual(elapsed[-1], 6 * 3600)
+        # 每 10 分钟一个目标时刻；轨迹点每 30 分钟一个，去重后全部 13 个点入选
+        self.assertEqual(elapsed, [i * 1800 for i in range(13)])
         self.assertIn(5 * 1800, elapsed)  # 最高点 2300 米
-        self.assertGreaterEqual(len(selected), 4)
-        self.assertLessEqual(len(selected), 8)
-        self.assertEqual(elapsed, sorted(elapsed))
         # 短越野 40 分钟：起点、最高点、终点
         short = [(39.9, 116.4, 1000, 0), (39.91, 116.41, 1600, 1200),
                  (39.92, 116.42, 1100, 2400)]
-        self.assertEqual([s[3] for s in module.select_trail_samples(short)], [0, 1200, 2400])
-        # 无海拔时只按时间采样
+        self.assertEqual([s[3] for s in module.select_track_samples(short)], [0, 1200, 2400])
+        # 无海拔时只按每 10 分钟采样加起终点
         no_alt = [(39.9, 116.4, None, 0), (39.91, 116.41, None, 3600),
                   (39.92, 116.42, None, 7200)]
-        self.assertEqual(len(module.select_trail_samples(no_alt)), 3)
+        self.assertEqual([s[3] for s in module.select_track_samples(no_alt)], [0, 3600, 7200])
+        # 密集轨迹：1 小时每分钟一个点，采样为 0/600/.../3600 加最高最低点
+        dense = [(39.9, 116.4, 100 + (500 if i == 17 else 0) - (50 if i == 43 else 0), i * 60)
+                 for i in range(61)]
+        self.assertEqual([s[3] for s in module.select_track_samples(dense)],
+                         [0, 600, 1020, 1200, 1800, 2400, 2580, 3000, 3600])
         # 无时间或点太少返回空，调用方退回单点
-        self.assertEqual(module.select_trail_samples([(39.9, 116.4, 1000, None)]), [])
-        self.assertEqual(module.select_trail_samples([(39.9, 116.4, 1000, 0)]), [])
-        self.assertEqual(module.select_trail_samples([]), [])
+        self.assertEqual(module.select_track_samples([(39.9, 116.4, 1000, None)]), [])
+        self.assertEqual(module.select_track_samples([(39.9, 116.4, 1000, 0)]), [])
+        self.assertEqual(module.select_track_samples([]), [])
 
     def test_trail_weather_uses_summit_cold_snow_and_elevation(self):
         module = self.load_module()
@@ -1180,7 +1249,7 @@ class WeatherMathTests(unittest.TestCase):
             return io.StringIO(json.dumps(payload))
 
         with patch.object(module.urllib.request, "urlopen", side_effect=urlopen):
-            emoji, description = module.trail_weather_annotation(activity, samples)
+            emoji, description = module.track_weather_annotation(activity, samples)
         self.assertIn("❄️", emoji)
         self.assertIn("💨", emoji)  # 山顶风速 35
         self.assertIn("🥶", emoji)  # 山顶体感 -12
@@ -1208,7 +1277,7 @@ class WeatherMathTests(unittest.TestCase):
         ]
         with patch.object(module.urllib.request, "urlopen",
                           return_value=io.StringIO(json.dumps(payload))):
-            emoji, description = module.trail_weather_annotation(activity, samples)
+            emoji, description = module.track_weather_annotation(activity, samples)
         # 温度采样值 0 与 -10（左格缺失取右格），范围含山顶冷端
         self.assertIn("-10.00°C - 0.00°C", description)
         self.assertIn("❄️", emoji)
@@ -1216,7 +1285,7 @@ class WeatherMathTests(unittest.TestCase):
             with patch.object(module.urllib.request, "urlopen",
                               return_value=io.StringIO(json.dumps(bad))):
                 with self.assertRaises(module.SyncError):
-                    module.trail_weather_annotation(activity, samples)
+                    module.track_weather_annotation(activity, samples)
 
     def test_completed_records_are_saved_before_next_activity_starts(self):
         module = self.load_module()

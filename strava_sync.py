@@ -302,8 +302,9 @@ def weather_annotation(activity, location, template=None):
     return render_weather(ranges, emoji, template)
 
 
-def select_trail_samples(samples):
-    """Pick trail weather points: start/end/highest/lowest plus time-even spread.
+def select_track_samples(samples):
+    """Pick weather points along the track: every 10 minutes of elapsed time,
+    plus start, end, highest and lowest points.
 
     samples are (latitude, longitude, altitude, elapsed_seconds) in track order.
     Returns [] when the track cannot support sampling; the caller then falls
@@ -313,12 +314,11 @@ def select_trail_samples(samples):
     if len(usable) < 2:
         return []
     total = max(sample[3] for sample in usable)
-    count = min(6, max(3, math.ceil(total / 3600) + 1)) if total > 0 else 3
     chosen = {0, len(usable) - 1}
-    if total > 0 and count > 1:
-        for step in range(count):
-            target = total * step / (count - 1)
-            chosen.add(min(range(len(usable)), key=lambda i: abs(usable[i][3] - target)))
+    target = 0
+    while target <= total:
+        chosen.add(min(range(len(usable)), key=lambda i: abs(usable[i][3] - target)))
+        target += 600
     with_altitude = [i for i, sample in enumerate(usable) if numeric(sample[2])]
     if with_altitude:
         chosen.add(max(with_altitude, key=lambda i: usable[i][2]))
@@ -358,8 +358,8 @@ def sample_series_code(times, codes, moment):
     return codes[nearest] if numeric(codes[nearest]) else None
 
 
-def trail_weather_annotation(activity, samples, template=None):
-    """Weather from several track points, each at the time the runner was there.
+def track_weather_annotation(activity, samples, template=None):
+    """Weather from several track points, each at the time the athlete was there.
 
     One Open-Meteo request carries every sample coordinate and altitude; ranges
     and the emoji aggregate across samples so summit cold, ridge wind and snow
@@ -446,7 +446,7 @@ def get_track_points(activity_id):
     return track_coordinates(get_streams(activity_id))
 
 
-def trail_track_samples(streams):
+def track_samples(streams):
     """Aligned (latitude, longitude, altitude, elapsed) for valid GPS points."""
     altitude = stream_data(streams, "altitude")
     elapsed = stream_data(streams, "time")
@@ -510,6 +510,18 @@ def process_activity(args, activity_id, activities, force=False):
     if activity.get("trainer") or str(activity.get("sport_type", "")).startswith("Virtual"):
         print(f"⏭️ 活动 {activity_id} 为室内活动，跳过")
         return "indoor"
+    # 覆盖范围（weather.override_gearaut 打开时）：越野跑 + 大于 20km 的骑行，
+    # gearaut 已写天气也用轨迹多点算法重算替换；其余活动 gearaut 主写、我方兜底。
+    override = (getattr(args, "override_gearaut", False)
+                and (str(activity.get("sport_type", "")) == "TrailRun"
+                     or (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
+                         and numeric(activity.get("distance"))
+                         and activity["distance"] > 20000)))
+    multipoint = getattr(args, "track_multipoint", True) or override
+    existing_weather = has_weather(activity.get("description"), args.weather_template)
+    # 只有真要算多点天气时才拉海拔、时间流；只做山峰匹配时坐标流就够。
+    streams_multipoint = (multipoint and args.latitude is None
+                          and (override or force or not existing_weather))
     streams_cache, streams_error = None, None
 
     def activity_streams():
@@ -518,8 +530,7 @@ def process_activity(args, activity_id, activities, force=False):
             raise streams_error
         if streams_cache is None:
             try:
-                streams_cache = get_streams(
-                    activity_id, getattr(args, "trail_run_multipoint", False))
+                streams_cache = get_streams(activity_id, streams_multipoint)
             except (SyncError, OSError, ValueError) as error:
                 streams_error = error
                 raise
@@ -529,7 +540,7 @@ def process_activity(args, activity_id, activities, force=False):
         return track_coordinates(activity_streams())
 
     # Cache successful and failed track reads for every consumer in this activity:
-    # peak matching and the location fallback use coordinates, trail weather
+    # peak matching and the location fallback use coordinates, multipoint weather
     # additionally uses altitude and elapsed time from the same streams request.
     peak_line = compute_peak_line(activity_id, activity, track_points) if args.reorder_summitbag else ""
     # 通勤步：≤10km 的非通勤骑行攒通勤+静音改动（VirtualRide 在上方按室内跳过，不到这里）
@@ -546,15 +557,10 @@ def process_activity(args, activity_id, activities, force=False):
                       and (activity.get("commute") or commute_fix)
                       and activity.get("visibility") != "only_me")
     map_style = map_style_for(args, activity)
-    # 越野多点算法是可选配置（weather.trail_run_multipoint，默认关）：
-    # 关着时越野跑与其它活动一致，gearaut 主写、我方单点兜底；
-    # 打开时才沿轨迹多点采样并覆盖 gearaut 的起点天气。
-    is_trail = (str(activity.get("sport_type", "")) == "TrailRun"
-                and getattr(args, "trail_run_multipoint", False))
-    if not force and not is_trail and has_weather(activity.get("description"), args.weather_template):
+    if not force and not override and existing_weather:
         # 天气已由 gearaut 或我方写好（我方是兜底）：天气步跳过，
         # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing。
-        # 打开越野多点开关的 TrailRun 不走这里，走下方 else 分支重算替换。
+        # 覆盖范围内的活动不走这里，走下方 else 分支重算替换。
         status = update_activity(args, activity, peak_line=peak_line, reorder_only=True,
                                  map_style=map_style, commute_fix=commute_fix,
                                  visibility_fix=visibility_fix)
@@ -564,15 +570,15 @@ def process_activity(args, activity_id, activities, force=False):
             return None if cached else "existing"
     else:
         emoji = description = None
-        if is_trail and args.latitude is None:
-            # 越野跑沿轨迹多点采样（起点/终点/最高/最低点加按时间均匀点），
-            # 每点取到达时刻的天气。轨迹不可用时退回起点单点，仍覆盖 gearaut。
+        if multipoint and args.latitude is None:
+            # 所有运动统一算法：沿轨迹每 10 分钟一个点，起点/终点/最高/最低点
+            # 强制加入，每点取到达时刻的天气。轨迹不可用时退回起点单点。
             try:
-                samples = select_trail_samples(trail_track_samples(activity_streams()))
+                samples = select_track_samples(track_samples(activity_streams()))
             except (SyncError, OSError, ValueError):
                 samples = []
             if samples:
-                emoji, description = trail_weather_annotation(activity, samples, args.weather_template)
+                emoji, description = track_weather_annotation(activity, samples, args.weather_template)
         if emoji is None:
             location = coordinates([args.latitude, args.longitude]) if args.latitude is not None else coordinates(activity.get("start_latlng"))
             if location is None:
@@ -682,7 +688,8 @@ def parse_args():
     args = parser.parse_args()
     args.lookback_days = config["sync"]["lookback_days"]
     args.map_style = config["map_style"]
-    args.trail_run_multipoint = config["weather"]["trail_run_multipoint"]
+    args.track_multipoint = config["weather"]["track_multipoint"]
+    args.override_gearaut = config["weather"]["override_gearaut"]
     args.dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1"
     if args.template is not None and not args.template.strip():
         parser.error("--template 必须指定天气模板文件路径")

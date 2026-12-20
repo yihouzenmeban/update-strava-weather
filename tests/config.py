@@ -35,7 +35,8 @@ class ConfigTests(unittest.TestCase):
         config = self.load()
         self.assertEqual(config["webhook"]["sync_delay_seconds"], 60)
         self.assertTrue(config["weather"]["reorder_summitbag"])
-        self.assertFalse(config["weather"]["trail_run_multipoint"])
+        self.assertTrue(config["weather"]["track_multipoint"])
+        self.assertFalse(config["weather"]["override_gearaut"])
         self.assertEqual(config["sync"]["page_size"], 50)
         self.assertIn("Not Powered By www.gearaut.com 🍚", config["weather"]["template"])
         self.assertFalse(self.local.exists())
@@ -63,13 +64,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["sync"]["page_size"], 50)
         self.assertIn("{t_min:.2f}", config["weather"]["template"])
 
-    def test_trail_run_multipoint_defaults_off_and_can_be_enabled_locally(self):
-        # 仓库默认以 gearaut 为主、我方兜底；越野多点算法只在个人配置打开
-        self.assertFalse(self.load()["weather"]["trail_run_multipoint"])
-        self.write({"weather": {"trail_run_multipoint": True}})
-        self.assertTrue(self.load()["weather"]["trail_run_multipoint"])
-        self.write({"weather": {"trail_run_multipoint": "yes"}})
-        with self.assertRaisesRegex(ValueError, "trail_run_multipoint"):
+    def test_weather_multipoint_and_override_defaults(self):
+        # 兜底多点采样默认开（对所有人都是改进）；覆盖 gearaut 默认关、个人配置打开
+        config = self.load()["weather"]
+        self.assertTrue(config["track_multipoint"])
+        self.assertFalse(config["override_gearaut"])
+        self.write({"weather": {"override_gearaut": True, "track_multipoint": False}})
+        config = self.load()["weather"]
+        self.assertTrue(config["override_gearaut"])
+        self.assertFalse(config["track_multipoint"])
+        self.write({"weather": {"override_gearaut": "yes"}})
+        with self.assertRaisesRegex(ValueError, "override_gearaut"):
             self.load()
 
     def test_title_defaults_and_partial_customization(self):
