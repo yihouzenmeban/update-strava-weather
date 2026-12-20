@@ -106,6 +106,14 @@ class TemplateTests(unittest.TestCase):
             description = "原备注\n" + legacy + "\n后记\n气温 1.0～2.0°C\nhttps://summitbag.com/example"
             self.assertEqual(strip_weather(description, template), "原备注\n后记\nhttps://summitbag.com/example")
 
+    def test_legacy_english_gearaut_block_is_removed(self):
+        # 2023 年 gearaut 英文旧格式与我方中文块并存时，两块都要能定位剥掉
+        english = ("Temperature: 20°C - 12°C\r\nFeels Like: 19.60°C - 12.10°C\r\n"
+                   "Humidity: 55% - 100%\r\nWind Speed: 6.12 km/h - 2.52 km/h\r\n"
+                   "Powered By www.gearaut.com")
+        description = "原备注\n" + english + "\n" + DEFAULT
+        self.assertEqual(strip_weather(description, load_template()), "原备注")
+
     def test_unlocatable_domain_block_is_not_deleted_or_duplicated(self):
         with self.assertRaisesRegex(ValueError, "无法定位"):
             strip_weather("重要备注\n旧天气布局 www.gearaut.com\n后记", load_template())

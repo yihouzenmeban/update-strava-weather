@@ -8,7 +8,7 @@
 
 - 一站式：OAuth 授权 / 令牌自动刷新 / 拉取活动 / 追加天气 / 更新
 - `sync` 分页发现新增活动并重试积压任务；已有处理记录的 ID 不重新入队，需要 `--force` 才重新处理
-- 标题：默认在原标题后追加天气 emoji，可自定义排版与固定文案或关闭更新；emoji 按 weather_code、当地时段和极值生成（🌞⛅☁️🌫️🌧️❄️⛈️🌙），体感 >30 加 🥵、<0 加 🥶，风速 >30 km/h 加 💨；越野跑标题如为 `越野跑（上午）` 这类中文时段格式，同步时译成英文（`Morning Trail Run`，时段对照见 `weather_template.py` 的 `TRAILRUN_TIME_EN`，不在表里的时段不翻译），天气符号等其余内容原样保留
+- 标题：默认在原标题后追加天气 emoji，可自定义排版与固定文案或关闭更新；emoji 按 weather_code、当地时段和极值生成（🌞⛅☁️🌫️🌧️❄️⛈️🌙），体感 >30 加 🥵、<0 加 🥶，风速 >30 km/h 加 💨；可选的个人特性 `title.translate_trail_run`（默认关）：打开后越野跑标题如为 `越野跑（上午）` 这类中文时段格式，同步时译成英文（`Morning Trail Run`，时段对照见 `weather_template.py` 的 `TRAILRUN_TIME_EN`，不在表里的时段不翻译），天气符号等其余内容原样保留
 - 描述：活动时段内各字段的 min - max（升序），精度由模板指定
 - 独立文本模板：自定义天气描述的字段、排版、精度和署名，默认输出保持原样
 - 山峰匹配：默认用全部有效轨迹点匹配离线 OSM 山峰库，将结果放在天气前，可配置关闭
@@ -77,7 +77,7 @@ update-strava-weather/
 | 配置组 | 内容 |
 | --- | --- |
 | `strava` | 应用密钥、API 基址 `api_base_url`、OAuth 等待超时、列表默认数量及令牌提前刷新时间 |
-| `title` | 标题模板 `template`、标题更新开关 `enabled` |
+| `title` | 标题模板 `template`、标题更新开关 `enabled`、越野跑中文时段标题翻译开关 `translate_trail_run`（默认关） |
 | `weather` | 模板正文 `template`、可选外部模板路径 `template_file`、山峰匹配开关 `reorder_summitbag`（沿用旧名称）、轨迹多点采样开关 `track_multipoint`（默认开）、覆盖 gearaut 开关 `override_gearaut`（默认关，见同步规则） |
 | `map_style` | 地图样式开关 `enabled`、有功率数据时样式 `power`、无功率数据时样式 `no_power` |
 | `sync` | 分页大小、首次扫描及增量重叠天数 |

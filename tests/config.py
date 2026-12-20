@@ -78,9 +78,11 @@ class ConfigTests(unittest.TestCase):
             self.load()
 
     def test_title_defaults_and_partial_customization(self):
-        self.assertEqual(self.load()["title"], {"enabled": True, "template": "{title} {emoji}"})
+        self.assertEqual(self.load()["title"], {"enabled": True, "template": "{title} {emoji}",
+                                               "translate_trail_run": False})
         self.write({"title": {"template": "{emoji} | {title}"}})
-        self.assertEqual(self.load()["title"], {"enabled": True, "template": "{emoji} | {title}"})
+        self.assertEqual(self.load()["title"], {"enabled": True, "template": "{emoji} | {title}",
+                                               "translate_trail_run": False})
         self.write({"title": {"enabled": False}})
         self.assertFalse(self.load()["title"]["enabled"])
 

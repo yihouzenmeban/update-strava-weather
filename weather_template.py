@@ -14,9 +14,13 @@ NUMBER = r"-?\d+(?:\.\d+)?"
 EMOJI_PATTERN = "(?:" + "|".join(re.escape(emoji) for emoji in WEATHER_EMOJIS) + ")+"
 # Legacy layouts have a known start and signature; never span arbitrary notes.
 LEGACY_BLOCK = re.compile(
-    r"^温度:[^\r\n]*\r?\n(?:湿度:[^\r\n]*\r?\n)?"
+    r"^(?:温度:[^\r\n]*\r?\n(?:湿度:[^\r\n]*\r?\n)?"
     r"(?:Not Powered By www\.gearaut\.com [🍚👻]|Powered By "
-    r"(?:www\.gearaut\.com|QWeather \(www\.qweather\.com\)))[ \t]*\r?$", re.M,
+    r"(?:www\.gearaut\.com|QWeather \(www\.qweather\.com\)))"
+    # 2023 年 gearaut 英文旧格式：四行英文标签 + Powered By 落款
+    r"|Temperature:[^\r\n]*\r?\nFeels Like:[^\r\n]*\r?\n"
+    r"Humidity:[^\r\n]*\r?\nWind Speed:[^\r\n]*\r?\n"
+    r"Powered By www\.gearaut\.com)[ \t]*\r?$", re.M,
 )
 # Preserve the previous title cleanup behavior for the default template.
 TITLE_EMOJI_TAIL = re.compile(r'[\s️‍☀-➿\U0001F300-\U0001F5FF\U0001F900-\U0001F9FF]+$')
