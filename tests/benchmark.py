@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Compare offline sync wall time and outputs against a Git revision."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import statistics
+import subprocess
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCENARIOS = ("cached", "single", "batch", "trail")
+
+# Keep the fake transport cheap. In particular, don't start a Python interpreter
+# for each curl or import urllib in unrelated Python processes.
+CURL = r'''#!/bin/bash
+set -eu
+read -r header
+[[ "$header" == "Authorization: Bearer offline" ]]
+method=GET
+while (( $# )); do
+  case "$1" in
+    -X) method=$2; shift ;;
+    -o) output=$2; shift ;;
+    --data-binary) body=${2#@}; shift ;;
+    https://*) url=$1 ;;
+  esac
+  shift
+done
+printf '%s %s\n' "$method" "${url%%&before=*}" >> calls
+case "$url" in
+  */athlete/activities\?*) cat list.json > "$output" ;;
+  */streams\?*) cat streams.json > "$output" ;;
+  */activities/*)
+    id=${url##*/}
+    if [[ "$method" == PUT ]]; then
+      cat "$body" >> "write-$id.json"
+    fi
+    cat "activity-$id.json" > "$output" ;;
+  *) exit 1 ;;
+esac
+printf 200
+'''
+
+WEATHER = '''
+import sys
+if sys.argv[0].endswith("strava_sync.py"):
+    import urllib.request
+
+    def fetch(url, timeout):
+        with open("calls", "a") as log:
+            print("weather", url, file=log)
+        return open("weather.json", "rb")
+
+    urllib.request.urlopen = fetch
+'''
+
+
+def prepare(directory, revision):
+    files = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", revision or "HEAD"], cwd=ROOT, text=True)
+    for name in files.splitlines():
+        if not (name.endswith((".py", ".sh")) or name == "config.default.json"):
+            continue
+        source = (subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=ROOT)
+                  if revision else (ROOT / name).read_bytes())
+        (directory / name).write_bytes(source)
+    (directory / "config.local.json").write_text(json.dumps({
+        "strava": {"client_id": "offline", "client_secret": "offline"}}))
+    (directory / ".strava_tokens.json").write_text(json.dumps({
+        "access_token": "offline", "refresh_token": "offline", "expires_at": 4102444800}))
+    (directory / "curl").write_text(CURL)
+    (directory / "curl").chmod(0o700)
+    (directory / "sitecustomize.py").write_text(WEATHER)
+    (directory / "peaks").mkdir()
+
+
+def scenario(directory, name):
+    trail = name == "trail"
+    ids = list(range(101, 111)) if name in ("batch", "cached") else [101]
+    duration = 14400 if trail else 1200
+    activities = [
+        dict(id=value, name="晨跑", description="手写备注", sport_type="TrailRun" if trail else "Run",
+             start_date="2020-01-01T00:00:00Z", start_date_local="2020-01-01T08:00:00Z",
+             moving_time=duration, start_latlng=[30, 110]) for value in ids]
+    for activity in activities:
+        (directory / f"activity-{activity['id']}.json").write_text(json.dumps(activity))
+    (directory / "list.json").write_text(json.dumps(activities))
+    elapsed = list(range(0, duration + 1, 1 if trail else 5))
+    streams = {"time": {"data": elapsed}, "altitude": {"data": elapsed},
+               "latlng": {"data": [[30 + t / 60000, 110 + t / 60000] for t in elapsed]}}
+    (directory / "streams.json").write_text(json.dumps(streams))
+    hourly = {"time": [1577836800 + 3600 * i for i in range(5)],
+              "temperature_2m": [12] * 5, "apparent_temperature": [10] * 5,
+              "wind_speed_10m": [5] * 5, "relative_humidity_2m": [71] * 5, "weather_code": [0] * 5}
+    (directory / "weather.json").write_text(json.dumps([{"hourly": hourly}] * (duration // 600 + 1)))
+    database = directory / "peaks/RunLogChinaPeaks.sqlite"
+    database.unlink(missing_ok=True)
+    if trail:
+        connection = sqlite3.connect(database)
+        with connection:
+            connection.execute("CREATE TABLE osm_peak (id, name, elevation_m, lat, lon)")
+            connection.executemany("INSERT INTO osm_peak VALUES (?,?,?,?,?)", [
+                (i, f"山峰{i}", 100 + i, 30 + i // 10 * .025, 110 + i % 10 * .025)
+                for i in range(100)])
+        connection.close()
+    return ids
+
+
+def run(directory, name, ids):
+    state = directory / ".strava_weather_state.json"
+    usage = directory / ".strava_api_usage.json"
+    state.unlink(missing_ok=True)
+    usage.unlink(missing_ok=True)
+    if name == "cached":
+        state.write_text(json.dumps({"version": 1, "activities": {str(i): "updated" for i in ids}}))
+    (directory / "calls").write_text("")
+    for path in directory.glob("write-*.json"):
+        path.unlink()
+    args = ["--all"] if len(ids) > 1 else ["--activity-id", str(ids[0])]
+    environment = {"PATH": f"{directory}:{os.environ['PATH']}", "PYTHONPATH": str(directory),
+                   "TMPDIR": str(directory), "HOME": str(directory)}
+    start = time.perf_counter()
+    result = subprocess.run(["bash", "update_strava_weather.sh", "sync", *args], cwd=directory,
+                            env=environment, capture_output=True, text=True, timeout=180)
+    seconds = time.perf_counter() - start
+    if result.returncode:
+        raise RuntimeError(result.stderr or result.stdout)
+    writes = {p.name: json.loads(p.read_text()) for p in directory.glob("write-*.json")}
+    calls = (directory / "calls").read_text().splitlines()
+    requests = json.loads(usage.read_text())["read_daily"]
+    expected = 0 if name == "cached" else len(ids)
+    if len(writes) != expected or requests != 3 * expected + int(len(ids) > 1):
+        raise AssertionError(f"{name}: unexpected write or request count")
+    return seconds, (calls, writes, json.loads(state.read_text()), requests)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", default="37754f3")
+    parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--scenario", choices=SCENARIOS, action="append")
+    args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as temp:
+        roots = [Path(temp) / name for name in ("baseline", "current")]
+        for root, rev in zip(roots, (args.baseline, None)):
+            root.mkdir()
+            prepare(root, rev)
+        for name in args.scenario or SCENARIOS:
+            for root in roots:
+                ids = scenario(root, name)
+            samples = [[], []]
+            for turn in range(args.repeat):
+                outputs = []
+                for side in (turn % 2, 1 - turn % 2):
+                    seconds, output = run(roots[side], name, ids)
+                    samples[side].append(seconds)
+                    outputs.append(output)
+                if outputs[0] != outputs[1]:
+                    raise AssertionError(f"{name}: requests, payloads, state or quota differ")
+            old, new = map(statistics.median, samples)
+            print(f"{name:8} {old:.4f}s -> {new:.4f}s  {old / new:.2f}x  "
+                  f"Strava={output[-1]}  PUT={len(output[1])}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
