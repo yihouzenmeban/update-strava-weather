@@ -89,20 +89,70 @@ def candidate_peaks(points, enter_radius_m, db_paths=None):
     return list(found.values())
 
 
-def count_passes(points, peak, enter_radius_m):
+def _unit_vector(lat, lon):
+    latitude, longitude = math.radians(lat), math.radians(lon)
+    cosine = math.cos(latitude)
+    return (cosine * math.cos(longitude), cosine * math.sin(longitude),
+            math.sin(latitude))
+
+
+def _track_blocks(points):
+    """Bound every consecutive group of points on the unit sphere."""
+    blocks = []
+    for start in range(0, len(points), 64):
+        block = points[start:start + 64]
+        axes = tuple(zip(*(_unit_vector(lat, lon) for lat, lon in block)))
+        lower = tuple(min(axis) for axis in axes)
+        upper = tuple(max(axis) for axis in axes)
+        blocks.append((block, lower, upper))
+    return blocks
+
+
+def count_passes(points, peak, enter_radius_m, *, blocks=None):
     """Enter/exit-radius state machine over the track points.
 
     First entry counts 1; only after the track reaches EXIT_RADIUS_M away
     may a re-entry count again.
+
+    Optional track blocks can skip groups whose bounds prove no entry/exit
+    is possible. Boundary decisions still use the original haversine distance.
     """
+    if blocks is None or not valid_point((peak["lat"], peak["lon"])):
+        blocks = ((points, None, None),)
+    else:
+        x, y, z = _unit_vector(peak["lat"], peak["lon"])
+        # Squared chord lengths are monotonic over these spherical radii.
+        # Slack exceeds rounding error, keeping threshold cases on haversine.
+        enter_limit = (2 * math.sin(enter_radius_m / 12742000)) ** 2 + 1e-12
+        exit_chord = (2 * math.sin(EXIT_RADIUS_M / 12742000)) ** 2
+        exit_limit, inside_limit = exit_chord + 1e-12, exit_chord - 1e-12
     count, inside = 0, False
-    for lat, lon in points:
-        dist = haversine_m(lat, lon, peak["lat"], peak["lon"])
-        if not inside and dist <= enter_radius_m:
-            inside = True
-            count += 1
-        elif inside and dist >= EXIT_RADIUS_M:
-            inside = False
+    for block, lower, upper in blocks:
+        if lower is not None:
+            dx = max(lower[0] - x, 0, x - upper[0])
+            dy = max(lower[1] - y, 0, y - upper[1])
+            dz = max(lower[2] - z, 0, z - upper[2])
+            nearest = dx * dx + dy * dy + dz * dz
+            if nearest > (exit_limit if inside else enter_limit):
+                inside = False
+                continue
+            dx = max(abs(lower[0] - x), abs(upper[0] - x))
+            dy = max(abs(lower[1] - y), abs(upper[1] - y))
+            dz = max(abs(lower[2] - z), abs(upper[2] - z))
+            farthest = dx * dx + dy * dy + dz * dz
+            if inside and farthest < inside_limit:
+                continue
+        for lat, lon in block:
+            dist = haversine_m(lat, lon, peak["lat"], peak["lon"])
+            if not inside and dist <= enter_radius_m:
+                inside = True
+                count += 1
+                if lower is not None and farthest < inside_limit:
+                    break  # The remaining points cannot leave the exit radius.
+            elif inside and dist >= EXIT_RADIUS_M:
+                inside = False
+                if lower is not None and nearest > enter_limit:
+                    break  # The remaining points cannot re-enter.
     return count
 
 
@@ -114,12 +164,15 @@ def match_peaks(points, sport_type, db_paths=None):
     clean = [tuple(p) for p in points if valid_point(p)]
     if len(clean) < 2:
         return []
-    matched = []
+    candidates = []
     for peak in candidate_peaks(clean, enter_radius_m, db_paths):
         name = clean_name(peak["name"])
-        if not name:
-            continue
-        passes = count_passes(clean, peak, enter_radius_m)
+        if name:
+            candidates.append((peak, name))
+    blocks = _track_blocks(clean) if len(clean) >= 128 and len(candidates) >= 4 else None
+    matched = []
+    for peak, name in candidates:
+        passes = count_passes(clean, peak, enter_radius_m, blocks=blocks)
         if passes:
             matched.append((name, peak["elevation_m"], passes))
     # Stable order: most passes first, then by name.

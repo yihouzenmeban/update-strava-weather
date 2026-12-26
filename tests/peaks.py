@@ -25,13 +25,13 @@ PEAKS = [
 ]
 
 
-def make_db():
+def make_db(rows=PEAKS):
     tmp = tempfile.mkdtemp()
     path = Path(tmp) / "test.sqlite"
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE osm_peak (id INTEGER PRIMARY KEY, name TEXT NOT NULL, "
                  "elevation_m REAL, lat REAL NOT NULL, lon REAL NOT NULL)")
-    conn.executemany("INSERT INTO osm_peak VALUES (?,?,?,?,?)", PEAKS)
+    conn.executemany("INSERT INTO osm_peak VALUES (?,?,?,?,?)", rows)
     conn.commit()
     conn.close()
     return [path]
@@ -89,6 +89,53 @@ class MatchTest(unittest.TestCase):
             self.assertEqual(peaks.match_peaks(points, "TrailRun"), [("测试峰", 500, 2)])
             self.assertEqual(distance.call_count, len(points))
 
+    def test_long_tracks_limit_distance_work_to_nearby_blocks(self):
+        points = [(10 + i / 4095, 20 + i / 4095) for i in range(4096)]
+        rows = [(i + 1, f"远峰{i}", None, 10 + i / 31, 21 - i / 31)
+                for i in range(32)]
+        rows.append((100, "中点峰", 500, *points[2048]))
+        paths = make_db(rows)
+        self.addCleanup(paths[0].parent.rmdir)
+        self.addCleanup(paths[0].unlink)
+        calls = 0
+        original_distance = peaks.haversine_m
+
+        def distance(*args):
+            nonlocal calls
+            calls += 1
+            return original_distance(*args)
+
+        with patch.object(peaks, "haversine_m", new=distance):
+            matched = peaks.match_peaks(points, "TrailRun", db_paths=paths)
+        self.assertEqual(matched, [("中点峰", 500, 1)])
+        self.assertLess(calls, len(points) * 2)
+
+    def test_indexed_blocks_keep_single_points_and_inclusive_boundaries(self):
+        for lat, lon in ((0, 0), (10, 20), (89.9999, 179.9999),
+                         (-89.9999, -179.9999), (90, 180), (-90, -180)):
+            with self.subTest(lat=lat, lon=lon):
+                direction = -1 if lat >= 0 else 1
+                entry = (lat + direction * math.degrees(100 / 6371000), lon)
+                outside = (lat + direction * math.degrees(101 / 6371000), lon)
+                exit_point = (lat + direction * math.degrees(1000 / 6371000), lon)
+                radius = peaks.haversine_m(*entry, lat, lon)
+                exit_radius = peaks.haversine_m(*exit_point, lat, lon)
+                points = [outside] * 128 + [entry] + [outside] * 128
+                points += [exit_point] + [outside] * 128 + [entry] + [outside] * 128
+                peak = {"lat": lat, "lon": lon}
+                with patch.object(peaks, "EXIT_RADIUS_M", exit_radius):
+                    self.assertEqual(peaks.count_passes(points, peak, radius), 2)
+                    self.assertEqual(peaks.count_passes(
+                        points, peak, radius, blocks=peaks._track_blocks(points)), 2)
+
+    def test_stationary_blocks_stop_distance_work_after_entry(self):
+        points = [(10, 20)] * 256
+        blocks = peaks._track_blocks(points)
+        with patch.object(peaks, "haversine_m", wraps=peaks.haversine_m) as distance:
+            self.assertEqual(peaks.count_passes(points, {"lat": 10, "lon": 20},
+                                               100, blocks=blocks), 1)
+            self.assertEqual(distance.call_count, 1)
+
     def test_format_line(self):
         line = peaks.format_peak_line([("大阳台", 587.0, 2), ("小阳台", 465.0, 1), ("无名峰", None, 1)])
         self.assertEqual(line, "⛰️ 大阳台 (587 m) ×2 • ⛰️ 小阳台 (465 m) • ⛰️ 无名峰")
@@ -123,6 +170,13 @@ class AllPointsTest(unittest.TestCase):
 class DescriptionTest(unittest.TestCase):
     WEATHER = ("温度: 10.00°C - 12.00°C\n湿度: 60.00% - 70.00%\n"
                "Not Powered By www.gearaut.com 🍚")
+
+    def setUp(self):
+        from weather_template import WeatherTemplate
+        template = WeatherTemplate("合成天气 {t_min:.2f}°C")
+        loader = patch("weather_template.load_template", return_value=template)
+        loader.start()
+        self.addCleanup(loader.stop)
 
     def test_peak_line_goes_before_weather(self):
         desc = f"我的备注\n\n{self.WEATHER}"
