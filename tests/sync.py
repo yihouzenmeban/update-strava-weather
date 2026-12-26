@@ -1332,6 +1332,23 @@ class WeatherMathTests(unittest.TestCase):
                 with self.assertRaises(module.SyncError):
                     module.track_weather_annotation(activity, samples)
 
+    def test_history_skips_unchanged_pages_and_saves_new_work_before_failure(self):
+        module = self.load_module()
+        path = self.config_root / "state.json"
+        path.write_text(json.dumps({"version": 1, "activities": {str(i): "updated" for i in range(1, 6)}}))
+        state = module.load_state(path)
+        args = module.argparse.Namespace(activity_id=None, all=True, since=None, until_timestamp=None,
+                                         page_size=2, force=False, dry_run=False)
+        pages = [[{"id": i}, {"id": i + 1}] for i in (1, 3, 5)]
+        with patch.object(module, "read_strava", side_effect=[*pages, module.SyncError("中断")]), \
+                patch.object(module, "save_state", wraps=module.save_state) as save:
+            with self.assertRaisesRegex(module.SyncError, "中断"):
+                module.discover(args, state, path, 1760900000)
+        durable = json.loads(path.read_text())
+        self.assertEqual(durable["version"], 2)
+        self.assertEqual(durable["pending"], {"6": False})
+        self.assertEqual(save.call_count, 2)
+
     def test_completed_records_are_saved_before_next_activity_starts(self):
         module = self.load_module()
         with tempfile.TemporaryDirectory(prefix="strava-state-") as directory:

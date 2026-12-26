@@ -13,7 +13,8 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCENARIOS = ("cached", "single", "batch", "trail", "reorder")
+SCENARIOS = ("cached", "single", "batch", "trail", "reorder", "history")
+HISTORY_PAGE_SIZE = 200
 
 # Keep the fake transport cheap. In particular, don't start a Python interpreter
 # for each curl or import urllib in unrelated Python processes.
@@ -33,7 +34,14 @@ while (( $# )); do
 done
 printf '%s %s\n' "$method" "${url%%&before=*}" >> calls
 case "$url" in
-  */athlete/activities\?*) cat list.json > "$output" ;;
+  */athlete/activities\?*)
+    if [[ "$SCENARIO" == history ]]; then
+      page=${url#*page=}
+      cat "list-${page%%&*}.json" > "$output"
+    else
+      cat list.json > "$output"
+    fi
+    ;;
   */streams\?*) cat streams.json > "$output" ;;
   */activities/*)
     id=${url##*/}
@@ -54,7 +62,7 @@ def offline(event, args):
         raise RuntimeError("Unexpected network request during benchmark")
 
 sys.addaudithook(offline)
-if sys.argv[0].endswith("strava_sync.py") and os.environ.get("SCENARIO") != "cached":
+if sys.argv[0].endswith("strava_sync.py") and os.environ.get("SCENARIO") not in ("cached", "history"):
     import urllib.request
 
     def fetch(url, timeout):
@@ -88,6 +96,12 @@ def prepare(directory, revision, *, reorder_delays=False):
 
 
 def scenario(directory, name):
+    if name == "history":
+        ids = list(range(10000000000, 10000010000))
+        for page, start in enumerate(range(0, len(ids) + 1, HISTORY_PAGE_SIZE), 1):
+            rows = [{"id": value} for value in ids[start:start + HISTORY_PAGE_SIZE]]
+            (directory / f"list-{page}.json").write_text(json.dumps(rows))
+        return ids
     trail = name == "trail"
     ids = list(range(101, 111)) if name in ("batch", "cached", "reorder") else [101]
     duration = 14400 if trail else 1200
@@ -128,7 +142,8 @@ def run(directory, name, ids):
     usage = directory / ".strava_api_usage.json"
     state.unlink(missing_ok=True)
     usage.unlink(missing_ok=True)
-    if name == "cached":
+    cached = name in ("cached", "history")
+    if cached:
         state.write_text(json.dumps({"version": 1, "activities": {str(i): "updated" for i in ids}}))
     (directory / "calls").write_text("")
     for path in directory.glob("write-*.json"):
@@ -137,6 +152,8 @@ def run(directory, name, ids):
     environment = {"PATH": f"{directory}:{os.environ['PATH']}", "PYTHONPATH": str(directory), "SCENARIO": name,
                    "TMPDIR": str(directory), "HOME": str(directory)}
     command = ["bash", "update_strava_weather.sh", "sync", *args]
+    if name == "history":
+        command.extend(["--page-size", str(HISTORY_PAGE_SIZE)])
     if name == "reorder":
         command = ["bash", "reorder_summitbag.sh"]
         environment["YES"] = "1"
@@ -149,9 +166,10 @@ def run(directory, name, ids):
     writes = {p.name: json.loads(p.read_text()) for p in directory.glob("write-*.json")}
     calls = (directory / "calls").read_text().splitlines()
     requests = json.loads(usage.read_text())["read_daily"]
-    expected = 0 if name == "cached" else len(ids)
+    expected = 0 if cached else len(ids)
     expected_weather = 0 if name == "reorder" else expected
-    expected_requests = (2 if name == "reorder" else 3) * expected + int(len(ids) > 1)
+    pages = len(ids) // HISTORY_PAGE_SIZE + 1 if name == "history" else int(len(ids) > 1)
+    expected_requests = (2 if name == "reorder" else 3) * expected + pages
     weather = sum(line.startswith("weather ") for line in calls)
     if len(writes) != expected or weather != expected_weather or requests != expected_requests:
         raise AssertionError(f"{name}: unexpected write or request count")

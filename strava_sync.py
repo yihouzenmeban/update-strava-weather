@@ -567,10 +567,15 @@ def process_activity(args, activity_id, activities, force=False):
 
 
 def enqueue(state, activity_id, force):
-    if activity_id in state["pending"]:
-        state["pending"][activity_id] = state["pending"][activity_id] or force
-    elif force or activity_id not in state["activities"]:
-        state["pending"][activity_id] = force
+    """Return whether this activity added work or upgraded an existing retry."""
+    pending = state["pending"]
+    if activity_id in pending:
+        if not force or pending[activity_id]:
+            return False
+    elif not force and activity_id in state["activities"]:
+        return False
+    pending[activity_id] = force
+    return True
 
 
 def discover(args, state, state_path, now, usage=None):
@@ -614,10 +619,13 @@ def discover(args, state, state_path, now, usage=None):
             ids.append(activity_id)
         if len(batch) == args.page_size and not any(activity_id not in found for activity_id in ids):
             raise SyncError("Strava 分页未推进，扫描进度未推进，请稍后重试")
+        changed = False
         for activity_id in ids:
             found[activity_id] = None
-            enqueue(state, activity_id, args.force)
-        if ids and not args.dry_run:
+            if enqueue(state, activity_id, args.force):
+                changed = True
+        # The first page also persists a possible v1 migration.
+        if ids and not args.dry_run and (page == 1 or changed):
             save_state(state_path, state)
         if len(batch) < args.page_size:
             break
