@@ -69,7 +69,12 @@ payload = [activity] if "/athlete/activities?" in url else activity
 output.write_text(json.dumps(payload))
 entry["file_mode"] = stat.S_IMODE(output.stat().st_mode)
 record()
-print(os.environ.get("MOCK_STATUS", "200"), end="")
+statuses = os.environ.get("MOCK_STATUS", "200").split(",")
+attempt = len(Path("requests.jsonl").read_text().splitlines()) - 1
+status = statuses[min(attempt, len(statuses) - 1)]
+if status == "network":
+    sys.exit(7)
+print(status, end="")
 '''
 
 class ScriptSecurityTests(unittest.TestCase):
@@ -255,6 +260,30 @@ class ScriptSecurityTests(unittest.TestCase):
         usage = json.loads((self.directory / ".strava_api_usage.json").read_text())
         self.assertEqual(usage["read_daily"], 3)
         self.assertEqual([entry["method"] for entry in self.requests()], ["GET", "GET", "PUT"])
+
+    def test_reorder_preserves_retry_delays_in_one_process(self):
+        path = self.directory / "config.local.json"
+        config = json.loads(path.read_text())
+        config["reorder"] = {"rate_retry_seconds": 13, "error_retry_seconds": 7,
+                             "request_interval_milliseconds": 150, "write_interval_milliseconds": 350}
+        path.write_text(json.dumps(config))
+        (self.directory / "sitecustomize.py").write_text("""
+import sys, time
+from pathlib import Path
+if Path(sys.argv[0]).name != "curl":
+    with open("starts", "a") as log:
+        print("start", file=log)
+def sleep(seconds):
+    with open("sleeps", "a") as log:
+        print(seconds, file=log)
+time.sleep = sleep
+""")
+        result = self.run_script("reorder_summitbag.sh", YES="1", MOCK_STATUS="429,503,network,200")
+        self.assert_success(result)
+        self.assertEqual([item["method"] for item in self.requests()], ["GET"] * 5 + ["PUT"])
+        self.assertEqual((self.directory / "sleeps").read_text().splitlines(), ["13", "7", "7", "0.15", "0.35"])
+        self.assertEqual(json.loads((self.directory / ".strava_api_usage.json").read_text())["read_daily"], 6)
+        self.assertEqual(len((self.directory / "starts").read_text().splitlines()), 1)
 
     def test_reorder_budget_pause_prevents_requests(self):
         import datetime as dt

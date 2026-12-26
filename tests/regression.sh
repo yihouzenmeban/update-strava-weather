@@ -43,7 +43,8 @@ test_reorder_preserves_trailing_text() {
   local occurrences
 
   mkdir -p "$work_dir"
-  cp "$ROOT_DIR/reorder_summitbag.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" "$work_dir/"
+  cp "$ROOT_DIR/reorder_summitbag.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" \
+    "$ROOT_DIR/strava_api.py" "$ROOT_DIR/update_strava_weather.sh" "$work_dir/"
   if [[ -f "$ROOT_DIR/weather_template.py" ]]; then
     cp "$ROOT_DIR/weather_template.py" "$work_dir/"
   fi

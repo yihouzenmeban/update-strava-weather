@@ -31,7 +31,7 @@ def check_config(config):
             raise ValueError(f"请在 config.local.json 的 strava.{field} 中填好 {field.upper()}")
 
 
-def access_token(config, interactive):
+def access_token(config, interactive, *, report_to=None):
     # Reopen on every request so rotations during a long batch are visible.
     path = ROOT / ".strava_tokens.json"
     tokens = read_json(path, private=True)
@@ -47,12 +47,12 @@ def access_token(config, interactive):
         if not interactive:
             env["STRAVA_NONINTERACTIVE"] = "1"
         result = subprocess.run(["bash", str(ROOT / "update_strava_weather.sh"), "_ensure_token"],
-                                env=env, stdout=sys.stderr)
+                                env=env, stdout=report_to or sys.stderr)
         if result.returncode:
             raise StopBatchError("请先运行 ./update_strava_weather.sh login 完成授权，再重试")
         tokens = read_json(path, private=True)
-    elif interactive:
-        print("→ 令牌仍有效，跳过刷新", file=sys.stderr)
+    elif report_to is not None:
+        print("→ 令牌仍有效，跳过刷新", file=report_to)
     token = tokens.get("access_token") if isinstance(tokens, dict) else None
     if not isinstance(token, str) or not token or "\n" in token or "\r" in token:
         raise StopBatchError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
@@ -80,9 +80,9 @@ def check_api_status(code):
     raise SyncError(f"Strava API HTTP {code}：请求失败")
 
 
-def request(config, method, endpoint, *, body=None, allow_missing=False, interactive=False):
+def request(config, method, endpoint, *, body=None, allow_missing=False, interactive=False, report_status=False):
     check_config(config)
-    token = access_token(config, interactive)
+    token = access_token(config, interactive, report_to=sys.stderr if interactive else None)
     http = config["http"]
     base = config["strava"]["api_base_url"].rstrip("/")
     with tempfile.TemporaryDirectory(prefix="strava-request-") as directory:
@@ -115,7 +115,7 @@ def request(config, method, endpoint, *, body=None, allow_missing=False, interac
             payload = json.loads(response.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             raise SyncError("Strava API 返回了无效的 JSON 响应") from None
-        if method == "PUT":
+        if report_status:
             print(f"→ HTTP 状态码: {code}")
         return payload
 
@@ -157,7 +157,7 @@ def read_strava(command, activity_id=None, allow_missing=False, extra=None, argu
 
 
 def put_activity(activity_id, updates):
-    return request(load_config(ROOT), "PUT", activity_endpoint(activity_id), body=updates)
+    return request(load_config(ROOT), "PUT", activity_endpoint(activity_id), body=updates, report_status=True)
 
 
 if __name__ == "__main__":

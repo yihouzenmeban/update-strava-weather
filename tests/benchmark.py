@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare offline sync wall time and outputs against a Git revision."""
+"""Compare offline sync and reorder wall time and outputs against a Git revision."""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SCENARIOS = ("cached", "single", "batch", "trail")
+SCENARIOS = ("cached", "single", "batch", "trail", "reorder")
 
 # Keep the fake transport cheap. In particular, don't start a Python interpreter
 # for each curl or import urllib in unrelated Python processes.
@@ -66,7 +66,7 @@ if sys.argv[0].endswith("strava_sync.py") and os.environ.get("SCENARIO") != "cac
 '''
 
 
-def prepare(directory, revision):
+def prepare(directory, revision, *, reorder_delays=False):
     command = ["git", "ls-tree", "--name-only", revision] if revision else ["git", "ls-files"]
     files = subprocess.check_output(command, cwd=ROOT, text=True)
     for name in files.splitlines():
@@ -75,8 +75,10 @@ def prepare(directory, revision):
         source = (subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=ROOT)
                   if revision else (ROOT / name).read_bytes())
         (directory / name).write_bytes(source)
-    (directory / "config.local.json").write_text(json.dumps({
-        "strava": {"client_id": "offline", "client_secret": "offline"}}))
+    config = {"strava": {"client_id": "offline", "client_secret": "offline"}}
+    if not reorder_delays:
+        config["reorder"] = {"request_interval_milliseconds": 0, "write_interval_milliseconds": 0}
+    (directory / "config.local.json").write_text(json.dumps(config))
     (directory / ".strava_tokens.json").write_text(json.dumps({
         "access_token": "offline", "refresh_token": "offline", "expires_at": 4102444800}))
     (directory / "curl").write_text(CURL)
@@ -87,13 +89,17 @@ def prepare(directory, revision):
 
 def scenario(directory, name):
     trail = name == "trail"
-    ids = list(range(101, 111)) if name in ("batch", "cached") else [101]
+    ids = list(range(101, 111)) if name in ("batch", "cached", "reorder") else [101]
     duration = 14400 if trail else 1200
     activities = [
         dict(id=value, name="晨跑", description="手写备注", sport_type="TrailRun" if trail else "Run",
              start_date="2020-01-01T00:00:00Z", start_date_local="2020-01-01T08:00:00Z",
              moving_time=duration, start_latlng=[30, 110]) for value in ids]
     for activity in activities:
+        if name == "reorder":
+            activity["sport_type"] = "TrailRun"
+            activity["description"] += ("\n温度: 10°C - 12°C\nPowered By www.gearaut.com"
+                                        "\n后记\nhttps://summitbag.com/example")
         (directory / f"activity-{activity['id']}.json").write_text(json.dumps(activity))
     (directory / "list.json").write_text(json.dumps(activities))
     elapsed = list(range(0, duration + 1, 1 if trail else 5))
@@ -130,8 +136,12 @@ def run(directory, name, ids):
     args = ["--all"] if len(ids) > 1 else ["--activity-id", str(ids[0])]
     environment = {"PATH": f"{directory}:{os.environ['PATH']}", "PYTHONPATH": str(directory), "SCENARIO": name,
                    "TMPDIR": str(directory), "HOME": str(directory)}
+    command = ["bash", "update_strava_weather.sh", "sync", *args]
+    if name == "reorder":
+        command = ["bash", "reorder_summitbag.sh"]
+        environment["YES"] = "1"
     start = time.perf_counter()
-    result = subprocess.run(["bash", "update_strava_weather.sh", "sync", *args], cwd=directory,
+    result = subprocess.run(command, cwd=directory,
                             env=environment, capture_output=True, text=True, timeout=180)
     seconds = time.perf_counter() - start
     if result.returncode:
@@ -140,10 +150,15 @@ def run(directory, name, ids):
     calls = (directory / "calls").read_text().splitlines()
     requests = json.loads(usage.read_text())["read_daily"]
     expected = 0 if name == "cached" else len(ids)
+    expected_weather = 0 if name == "reorder" else expected
+    expected_requests = (2 if name == "reorder" else 3) * expected + int(len(ids) > 1)
     weather = sum(line.startswith("weather ") for line in calls)
-    if len(writes) != expected or weather != expected or requests != 3 * expected + int(len(ids) > 1):
+    if len(writes) != expected or weather != expected_weather or requests != expected_requests:
         raise AssertionError(f"{name}: unexpected write or request count")
-    return seconds, (calls, writes, json.loads(state.read_text()), requests)
+    saved = json.loads(state.read_text()) if state.exists() else None
+    if (saved is None) != (name == "reorder"):
+        raise AssertionError(f"{name}: unexpected sync state")
+    return seconds, (calls, writes, saved, requests)
 
 
 def main():
@@ -151,6 +166,8 @@ def main():
     parser.add_argument("--baseline", default="37754f3")
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--scenario", choices=SCENARIOS, action="append")
+    parser.add_argument("--reorder-delays", action="store_true",
+                        help="include configured sleeps in the reorder benchmark")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
@@ -159,7 +176,7 @@ def main():
         roots = [Path(temp) / name for name in ("baseline", "current")]
         for root, rev in zip(roots, (args.baseline, None)):
             root.mkdir()
-            prepare(root, rev)
+            prepare(root, rev, reorder_delays=args.reorder_delays)
         for name in args.scenario or SCENARIOS:
             for root in roots:
                 ids = scenario(root, name)
