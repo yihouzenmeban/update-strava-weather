@@ -60,6 +60,8 @@ if "--data-binary" in args:
     entry["body_mode"] = stat.S_IMODE(body.stat().st_mode)
     entry["body"] = json.loads(body.read_text())
 activity = {"id": 123, "name": "晨跑", "description": "原备注", "sport_type": "Run"}
+if os.environ.get("MOCK_WEATHER") == "1":
+    activity["description"] += "\n温度: 10°C - 12°C\nPowered By www.gearaut.com"
 if os.environ.get("MOCK_REORDER") == "1":
     activity.update(sport_type="TrailRun", description=(
         "原备注\n温度: 10°C - 12°C\nPowered By www.gearaut.com\nhttps://summitbag.com/example"))
@@ -77,7 +79,7 @@ class ScriptSecurityTests(unittest.TestCase):
         self.directory = Path(self.temporary.name)
         for name in ("update_strava_weather.sh", "reorder_summitbag.sh", "strava_common.sh", "strava_oauth.py",
                      "weather_template.py", "project_config.py", "config.default.json", "api_usage.py",
-                     "peaks.py", "activity_update.py"):
+                     "peaks.py", "activity_update.py", "strava_api.py", "strava_sync.py", "title_sync.py"):
             source = ROOT / name
             if source.exists():
                 shutil.copy2(source, self.directory)
@@ -126,6 +128,21 @@ class ScriptSecurityTests(unittest.TestCase):
                 for path in (self.token_file, self.directory / "config.local.json"):
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
+    def test_read_command_reports_token_status_on_stderr_only(self):
+        result = self.run_script("update_strava_weather.sh", "list")
+        self.assert_success(result)
+        self.assertEqual(json.loads(result.stdout)[0]["id"], 123)
+        self.assertIn("令牌仍有效，跳过刷新", result.stderr)
+
+    def test_invalid_expiry_stops_before_refresh(self):
+        self.token_file.write_text(json.dumps({
+            "access_token": ACCESS, "refresh_token": REFRESH, "expires_at": "1+2",
+        }))
+        result = self.run_script("update_strava_weather.sh", "list")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("令牌缓存无效", result.stderr)
+        self.assertEqual(self.requests(), [])
+
     def test_token_exchange_and_both_refresh_paths_save_private_tokens(self):
         for script, args in (("update_strava_weather.sh", ("auth",)),
                              ("update_strava_weather.sh", ("list",)),
@@ -141,6 +158,22 @@ class ScriptSecurityTests(unittest.TestCase):
                 self.assertEqual(json.loads(self.token_file.read_text())["refresh_token"],
                                  "dummy-new-refresh-token")
                 self.assertEqual(list(self.directory.glob(".strava_tokens.*")), [self.token_file])
+
+    def test_sync_uses_refreshed_token_and_logs_only_data_requests(self):
+        self.token_file.write_text(json.dumps({
+            "access_token": ACCESS, "refresh_token": REFRESH, "expires_at": 0,
+        }))
+        result = self.run_script("update_strava_weather.sh", "sync", "--activity-id", "123",
+                                 "--no-reorder-summitbag", trace=True, MOCK_WEATHER="1")
+        self.assert_success(result)
+        self.assertEqual([entry["method"] for entry in self.requests()], ["POST", "GET", "PUT"])
+        self.assertEqual(json.loads((self.directory / ".strava_api_usage.json").read_text())["read_daily"], 2)
+        for entry in self.requests()[1:]:
+            self.assertEqual((entry["directory_mode"], entry["file_mode"]), (0o700, 0o600))
+        self.assertEqual(self.requests()[-1]["body_mode"], 0o600)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+        for value in (SECRET, ACCESS, REFRESH, "dummy-new-access-token", "dummy-new-refresh-token"):
+            self.assertNotIn(value, result.stdout + result.stderr + json.dumps(self.requests()))
 
     def test_curl_arguments_and_shell_trace_do_not_expose_credentials(self):
         for script, args in (("update_strava_weather.sh", ("auth",)),

@@ -57,6 +57,16 @@ def build_updates(activity, *, template, title_config, emoji="", description="",
     return updates
 
 
+def print_preview(activity, updates):
+    name, desc = activity.get("name") or "", activity.get("description") or ""
+    print("  原标题:", name)
+    print("  新标题:", updates.get("name", name))
+    if desc:
+        print("  原描述:", desc.replace("\n", " | "))
+    print("  新描述:")
+    print(updates.get("description", desc))
+
+
 def main(argv):
     activity_path, body_path, activity_id = argv
     try:
@@ -93,13 +103,7 @@ def main(argv):
         return 3 if reorder_only else 0
     with open(body_path, "w", encoding="utf-8") as output:
         json.dump(updates, output, ensure_ascii=False)
-    name, desc = activity.get("name") or "", activity.get("description") or ""
-    print("  原标题:", name)
-    print("  新标题:", updates.get("name", name))
-    if desc:
-        print("  原描述:", desc.replace("\n", " | "))
-    print("  新描述:")
-    print(updates.get("description", desc))
+    print_preview(activity, updates)
     return 0
 
 

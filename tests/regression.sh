@@ -110,7 +110,8 @@ PY
 test_read_commands() {
   local work_dir="$TMP_DIR/read"
   mkdir -p "$work_dir/bin"
-  cp "$ROOT_DIR/update_strava_weather.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" "$work_dir/"
+  cp "$ROOT_DIR/update_strava_weather.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" \
+    "$ROOT_DIR/strava_api.py" "$work_dir/"
   prepare_config "$work_dir"
   cat > "$work_dir/.strava_tokens.json" <<'EOF'
 {"access_token":"test-access-token","refresh_token":"test-refresh-token","expires_at":4102444800}

@@ -22,7 +22,8 @@
 ```
 update-strava-weather/
 ├── update_strava_weather.sh        主脚本
-├── strava_common.sh               凭据权限和安全请求公共逻辑
+├── strava_common.sh               Shell 授权、令牌刷新和手动更新请求
+├── strava_api.py                  同步及只读命令共用的 Strava 数据请求、校验和记量
 ├── strava_oauth.py                本地 OAuth 回调与 state 校验
 ├── strava_sync.py                 自动补齐天气、处理记录与并发锁
 ├── activity_update.py             活动变化字段计算与更新预览
@@ -41,7 +42,7 @@ update-strava-weather/
 ├── .agents/skills/strava-weather-update/SKILL.md   共享技能源文件
 ├── .claude/skills -> ../.agents/skills             Claude 技能兼容入口
 ├── webhook/                       接收器、部署模板及独立部署说明
-├── tests/                         隔离回归测试
+├── tests/                         隔离回归测试和离线性能基准
 ├── .gitignore
 └── README.md
 ```
@@ -210,7 +211,7 @@ ACTIVITY_ID=123 WEATHER_EMOJI='☁️🥵' WEATHER_DESC_FILE=/path/to/desc.txt Y
 - `auth` — 从标准输入读取授权码并换令牌；终端输入不回显，避免写进命令行参数和历史
 - `list [数量]` — 获取最近的活动，数量取 `strava.list_count`，最多 200 条（`GET /athlete/activities`）；默认值见 [配置](config.default.json)
 - `get` — 获取 `ACTIVITY_ID` 对应的活动详情（`GET /activities/{id}`）
-- `streams` — 获取 `ACTIVITY_ID` 对应的坐标流（`GET /activities/{id}/streams`，`keys=latlng`）
+- `streams` — 获取 `ACTIVITY_ID` 对应的轨迹流（`GET /activities/{id}/streams`，默认取坐标、海拔和时间）
 - `show` — 等同 `DRY_RUN=1`，仅预览
 - 不带参数 — 拉取活动、追加天气、确认后更新
 
@@ -338,7 +339,7 @@ Powered By www.gearaut.com
 
 ## API 用量与配额
 
-`strava_common.sh` 的数据 API 请求会尽力记录到 `.strava_api_usage.json`，统一计入 read（2026-10-21 实测响应头结论：Strava 的 read 与 overall 两组 usage 恒等、限额又更低，读限额打满时 PUT 同样被 429，overall 永远不可能先触线，故记量只保留 read 两档）。旧版独立排序脚本也共用此鉴权、请求与用量记录。独立的 `.strava_api_usage.json.lock` 在读取、修改、原子替换 JSON 的整个过程持锁，避免并发写入丢计数；两个文件均保持私有权限并排除提交。它是本仓库的本地估计，不是 Strava 账户的权威计数；其它应用及网页操作的请求不自动计入，记录失败也不阻止请求。
+`strava_api.py` 和 `strava_common.sh` 的数据 API 请求会尽力记录到 `.strava_api_usage.json`，统一计入 read（2026-10-21 实测响应头结论：Strava 的 read 与 overall 两组 usage 恒等、限额又更低，读限额打满时 PUT 同样被 429，overall 永远不可能先触线，故记量只保留 read 两档）。旧版独立排序脚本也共用此鉴权、请求与用量记录。独立的 `.strava_api_usage.json.lock` 在读取、修改、原子替换 JSON 的整个过程持锁，避免并发写入丢计数；两个文件均保持私有权限并排除提交。它是本仓库的本地估计，不是 Strava 账户的权威计数；其它应用及网页操作的请求不自动计入，记录失败也不阻止请求。
 
 ```bash
 python3 api_usage.py status    # 查看本地用量、预留与可用量；可能创建本地锁文件
@@ -358,6 +359,8 @@ python3 api_usage.py check     # 批量预留检查：通过返回 0，触线返
 实际活动同步使用 [strava-weather-update 技能](.agents/skills/strava-weather-update/SKILL.md)，例如在仓库目录内要求 Agent“更新我最新活动的天气”。技能调用本地脚本并报告结果，无需连接 Strava MCP。
 
 修改仓库前阅读 [AGENTS.md](AGENTS.md)，其中包含任务入口、验证命令和共享软链维护约定；webhook 运维另见 [部署说明](webhook/README.md)。
+
+离线性能基准、各项优化的原理、实测收益与代价见 [性能优化记录](docs/performance.md)。
 
 ## 注意
 

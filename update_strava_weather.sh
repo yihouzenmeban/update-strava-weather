@@ -37,6 +37,12 @@
 set +x
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+# 批量和只读入口直接复用 Python 请求逻辑，过期时才回到 Shell 刷新。
+case "${1:-run}" in
+  sync) shift; exec python3 "$SCRIPT_DIR/strava_sync.py" "$@" ;;
+  list|get|streams) exec python3 "$SCRIPT_DIR/strava_api.py" "$@" ;;
+esac
+
 # shellcheck source=strava_common.sh
 source "$SCRIPT_DIR/strava_common.sh"
 
@@ -76,41 +82,6 @@ print("  过期时间  :",time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(d["ex
   save_tokens
   echo "→ 令牌已保存到 $TOKEN_FILE"
 }
-
-# 只读 API 用子 shell 管理临时文件，不影响更新命令的 EXIT trap。
-do_read() (
-  local endpoint
-  case "$1" in
-    list)
-      local count="${2:-$STRAVA_LIST_COUNT}"
-      [[ "$count" =~ ^[1-9][0-9]{0,2}$ ]] && (( count <= 200 )) || die "活动数量必须为 1–200 的整数"
-      local page="${STRAVA_PAGE:-1}"
-      [[ "$page" =~ ^[1-9][0-9]{0,8}$ ]] || die "STRAVA_PAGE 必须为正整数"
-      endpoint="athlete/activities?page=${page}&per_page=${count}"
-      if [[ -n "${STRAVA_AFTER:-}" ]]; then
-        [[ "$STRAVA_AFTER" =~ ^[0-9]{1,12}$ ]] || die "STRAVA_AFTER 必须为非负整数时间戳"
-        endpoint+="&after=${STRAVA_AFTER}"
-      fi
-      if [[ -n "${STRAVA_BEFORE:-}" ]]; then
-        [[ "$STRAVA_BEFORE" =~ ^[0-9]{1,12}$ ]] || die "STRAVA_BEFORE 必须为非负整数时间戳"
-        endpoint+="&before=${STRAVA_BEFORE}"
-      fi
-      ;;
-    get|streams)
-      [[ "${ACTIVITY_ID:-}" =~ ^[1-9][0-9]*$ ]] || die "请通过环境变量 ACTIVITY_ID 指定有效的活动 ID（正整数）"
-      endpoint="activities/${ACTIVITY_ID}"
-      if [[ "$1" == "streams" ]]; then
-        # sync 按越野多点开关决定是否带海拔/时间流；手动 streams 默认三流全拉
-        local stream_keys="${STRAVA_STREAM_KEYS:-latlng,altitude,time}"
-        [[ "$stream_keys" == "latlng" || "$stream_keys" == "latlng,altitude,time" ]] \
-          || die "STRAVA_STREAM_KEYS 无效"
-        endpoint+="/streams?keys=${stream_keys}&key_by_type=true"
-      fi
-      ;;
-  esac
-
-  strava_request GET "${STRAVA_API_BASE_URL}/${endpoint}"
-)
 
 # 更新活动：拉取当前 name/description，去掉旧天气标注，追加新天气后 PUT
 do_update() (
@@ -176,7 +147,7 @@ PY
 # ====== 入口 ======
 check_config
 case "${1:-run}" in
-  sync) shift; python3 "$SCRIPT_DIR/strava_sync.py" "$@" ;;
+  _ensure_token) require_token ;;
   login) do_login ;;
   auth)
     [[ $# -eq 1 ]] || die "用法: $0 auth（从标准输入读取授权码，不接受命令行参数）"
@@ -185,7 +156,6 @@ case "${1:-run}" in
     echo >&2
     do_auth "$code"
     ;;
-  list|get|streams) do_read "$1" "${2:-}" ;;
   show) DRY_RUN=1 do_update ;;
   run|"") do_update ;;
   api-usage) python3 "$SCRIPT_DIR/api_usage.py" status ;;

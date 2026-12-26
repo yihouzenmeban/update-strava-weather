@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, urlsplit
 
 
@@ -28,7 +29,7 @@ MOUNTAINS = "⛰️ 馒头峪 (767 m) • ⛰️ 萝芭地北尖 (1,146 m) | �
 
 CURL_MOCK = r'''#!/usr/bin/env python3
 import datetime as dt
-import json, sys
+import json, stat, sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 args = sys.argv[1:]
@@ -47,7 +48,10 @@ dataset = scenario.get("activities", [scenario["activity"]])
 details = {str(item["id"]): item for item in dataset}
 details.update(scenario.get("details", {}))
 if method == "PUT":
-    body = json.loads(Path(args[args.index("--data-binary") + 1][1:]).read_text())
+    path = Path(args[args.index("--data-binary") + 1][1:])
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    body = json.loads(path.read_text())
     entry["body"] = body
     status = str(scenario.get("put_status_by_id", {}).get(activity_id, scenario.get("put_status", 200)))
     payload = dict(body, id=scenario.get("put_id", int(activity_id)),
@@ -77,8 +81,12 @@ print(status, end="")
 '''
 
 WEATHER_MOCK = r'''
-import json, urllib.error, urllib.request
+import json, os, sys
 from pathlib import Path
+if os.environ.get("COUNT_STARTS") and Path(sys.argv[0]).name != "curl":
+    with open("starts", "a") as log:
+        print("start", file=log)
+import urllib.error, urllib.request
 class Response:
     def __init__(self, payload): self.payload = payload
     def __enter__(self): return self
@@ -104,7 +112,7 @@ class SyncFixture(unittest.TestCase):
         self.directory = Path(self.temporary.name)
         for name in ("update_strava_weather.sh", "strava_common.sh", "strava_sync.py", "weather_template.py",
                      "project_config.py", "config.default.json", "peaks.py", "api_usage.py", "activity_update.py",
-                     "title_sync.py"):
+                     "title_sync.py", "strava_api.py"):
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, self.directory)
         self.config = {"strava": {"client_id": "test-client-id", "client_secret": "test-client-secret"}}
@@ -163,6 +171,26 @@ class SyncFixture(unittest.TestCase):
 
 
 class SyncTests(SyncFixture):
+    def test_help_works_before_login(self):
+        (self.directory / "config.local.json").unlink()
+        result = self.sync("--help")
+        self.assert_success(result)
+        self.assertIn("--activity-id", result.stdout)
+        self.assertEqual(self.requests(), [])
+
+    def test_batch_reuses_python_processes_across_activities(self):
+        starts = self.directory / "starts"
+        counts = []
+        for size in (1, 2):
+            starts.write_text("")
+            self.clear_requests()
+            self.scenario["activities"] = [dict(self.activity, id=123 + i) for i in range(size)]
+            self.assert_success(self.sync("--all", "--force", COUNT_STARTS="1"))
+            self.assertEqual(sum(item.get("method") == "PUT" for item in self.requests()), size)
+            counts.append(len(starts.read_text().splitlines()))
+        self.assertGreater(counts[0], 0)
+        self.assertEqual(counts[0], counts[1])
+
     def test_peak_matching_and_weather_share_one_track_request(self):
         self.activity["start_latlng"] = []
         self.scenario["streams"] = {"latlng": {"data": [None, [39.9, 116.4], [39.91, 116.41]]}}
@@ -671,6 +699,15 @@ class SyncTests(SyncFixture):
         self.assert_success(self.sync())
         self.assertTrue(self.state.exists())
 
+    def test_invalid_activity_title_keeps_retry_and_continues_batch(self):
+        self.scenario["activities"] = [dict(self.activity, name=42), dict(self.activity, id=124)]
+        result = self.sync("--all")
+        self.assertEqual(result.returncode, 1)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["pending"], {"123": False})
+        self.assertEqual(state["activities"], {"124": "updated"})
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_404_activity_is_cleared_from_pending_queue(self):
         # 活动已删除（详情 404）：记为 gone 并从待处理队列移出，同步仍算成功；
         # 否则每轮 sync 的列表扫描都会把它重新入队，反复白耗配额
@@ -1065,25 +1102,18 @@ class WeatherMathTests(unittest.TestCase):
         module.ROOT = self.config_root
         return module
 
-    def test_activity_snapshot_handoff_is_private_and_cleaned_up(self):
+    def test_update_uses_snapshot_and_validates_put_response(self):
         module = self.load_module()
-        args = module.argparse.Namespace(dry_run=False, reorder_summitbag=True, template=None)
+        args = module.argparse.Namespace(dry_run=False, reorder_summitbag=True,
+                                         weather_template=module.load_template(),
+                                         title_config=module.load_config(self.config_root)["title"])
         activity = {"id": 123, "name": "晨跑", "description": "手写备注"}
-        snapshots = []
-
-        def invoke(command, activity_id=None, extra=None, arguments=()):
-            self.assertEqual(activity_id, "123")
-            path = Path(extra["STRAVA_SYNC_ACTIVITY_FILE"])
-            snapshots.append(path)
-            self.assertEqual(json.loads(path.read_text()), activity)
-            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
-            return subprocess.CompletedProcess([], 0, stdout="", stderr="")
-
-        with patch.object(module, "invoke", side_effect=invoke):
-            module.update_activity(args, activity, description="天气说明")
-        self.assertTrue(snapshots)
-        self.assertFalse(snapshots[0].parent.exists())
+        with patch.object(module, "put_activity", return_value={"id_str": "999"}) as put, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(module.SyncError):
+                module.update_activity(args, activity, description="天气说明")
+            put.assert_called_once_with("123", {"description": "手写备注\n天气说明"})
+        self.assertEqual(activity["description"], "手写备注")
 
     def test_current_and_legacy_weather_signatures_are_recognized(self):
         module = self.load_module()
@@ -1223,6 +1253,21 @@ class WeatherMathTests(unittest.TestCase):
         self.assertEqual(module.select_track_samples([(39.9, 116.4, 1000, 0)]), [])
         self.assertEqual(module.select_track_samples([]), [])
 
+    def test_sample_selection_preserves_track_order_and_first_ties(self):
+        module = self.load_module()
+        samples = [(30, i, height, elapsed) for i, (height, elapsed) in enumerate([
+            (3, 100), (4, 610), (4, 590), (9, None), (7, 610), (0, 6000),
+            (4, 1200), (4, 1200), (7, 5400), (4, 200)])]
+        self.assertEqual(module.select_track_samples(samples), [samples[i] for i in (0, 1, 4, 5, 6, 8, 9)])
+
+    def test_long_track_sample_search_limits_distance_checks(self):
+        module = self.load_module()
+        samples = [(30, 110, None, i) for i in range(3601)]
+        with patch.object(module, "abs", wraps=abs, create=True) as distance:
+            selected = module.select_track_samples(samples)
+        self.assertEqual(selected, samples[::600])
+        self.assertLessEqual(distance.call_count, 2 * len(selected))
+
     def test_trail_weather_uses_summit_cold_snow_and_elevation(self):
         module = self.load_module()
         start = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)).replace(
@@ -1292,6 +1337,8 @@ class WeatherMathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="strava-state-") as directory:
             root = Path(directory)
             shutil.copy2(ROOT / "config.default.json", root)
+            (root / "config.local.json").write_text(json.dumps(
+                {"strava": {"client_id": "offline", "client_secret": "offline"}}))
             activities = [{"id": 123}, {"id": 124}]
             calls = []
 

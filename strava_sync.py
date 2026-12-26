@@ -11,16 +11,16 @@ import os
 from pathlib import Path
 import re
 import stat
-import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
-import urllib.request
 from urllib.parse import urlencode
 
+from activity_update import build_updates, print_preview
+from strava_api import SyncError, StopBatchError, check_config, put_activity, read_strava, usage_tracker
 from weather_template import has_weather, load_template
-from project_config import load_config
+from project_config import load_config, read_json
 from title_sync import activity_id_str, record_title_pending
 
 
@@ -31,18 +31,6 @@ def peak_helpers():
     except ImportError:
         return None
     return SPORT_RULES, format_peak_line, match_peaks, update_peak_line
-
-
-def usage_tracker():
-    """API 用量守卫；模块缺失时返回 None（降级为无保护运行）。"""
-    try:
-        from api_usage import UsageTracker
-    except ImportError:
-        return None
-    try:
-        return UsageTracker()
-    except (OSError, ValueError):
-        return None
 
 
 ROOT = Path(__file__).resolve().parent
@@ -63,14 +51,6 @@ def weather_retry_delay(error):
     except (TypeError, ValueError):
         return WEATHER_RETRY_DELAY_SECONDS
     return min(max(delay, 1), WEATHER_RETRY_MAX_DELAY_SECONDS)
-
-
-class SyncError(Exception):
-    pass
-
-
-class StopBatchError(SyncError):
-    pass
 
 
 class BudgetPause(SyncError):
@@ -126,39 +106,13 @@ def save_state(path, state):
     fd, temporary = tempfile.mkstemp(prefix=".strava_weather_state.", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(state, output, indent=2)
+            output.write(json.dumps(state, indent=2))
             output.flush()
             os.fsync(output.fileno())
         os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-
-
-def invoke(command, activity_id=None, extra=None, arguments=()):
-    environment = dict(os.environ, STRAVA_NONINTERACTIVE="1")
-    if activity_id is not None:
-        environment["ACTIVITY_ID"] = str(activity_id)
-    if extra:
-        environment.update(extra)
-    return subprocess.run(["bash", str(ROOT / "update_strava_weather.sh"), command, *arguments],
-                          env=environment, text=True, capture_output=True)
-
-
-def script_error(result, fallback):
-    message = result.stderr.strip() or fallback
-    if any(marker in message for marker in ("HTTP 401", "HTTP 403", "HTTP 429", "完成授权")):
-        return StopBatchError(message)
-    return SyncError(message)
-
-
-def read_strava(command, activity_id=None, allow_missing=False, extra=None, arguments=()):
-    result = invoke(command, activity_id, extra, arguments)
-    if result.returncode:
-        if allow_missing and "HTTP 404" in result.stderr:
-            return {}
-        raise script_error(result, f"Strava {command} 读取失败")
-    return json.loads(result.stdout)
 
 
 def numeric(value):
@@ -221,11 +175,14 @@ def coordinates(value):
 
 def fetch_weather(url):
     """Fetch an Open-Meteo payload; 429 waits per Retry-After and retries once."""
+    import urllib.request
+
     for attempt in range(2):
         try:
             with urllib.request.urlopen(url, timeout=load_config(ROOT)["http"]["weather_timeout_seconds"]) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
+            error.close()
             if error.code == 429 and attempt == 0:
                 delay = weather_retry_delay(error)
                 print(f"⏳ Open-Meteo 429，等待 {delay} 秒后重试")
@@ -313,11 +270,19 @@ def select_track_samples(samples):
     usable = [sample for sample in samples if numeric(sample[3])]
     if len(usable) < 2:
         return []
-    total = max(sample[3] for sample in usable)
+    # Keep the first track position for duplicate times. Compare the original
+    # indices on ties, including when the stream arrived out of time order.
+    first_at = {}
+    for index, sample in enumerate(usable):
+        first_at.setdefault(sample[3], index)
+    times = sorted(first_at)
     chosen = {0, len(usable) - 1}
     target = 0
-    while target <= total:
-        chosen.add(min(range(len(usable)), key=lambda i: abs(usable[i][3] - target)))
+    while target <= times[-1]:
+        right = bisect_left(times, target)
+        nearby = times[max(0, right - 1):right + 1]
+        closest = min(nearby, key=lambda t: (abs(t - target), first_at[t]))
+        chosen.add(first_at[closest])
         target += 600
     with_altitude = [i for i, sample in enumerate(usable) if numeric(sample[2])]
     if with_altitude:
@@ -399,25 +364,27 @@ def track_weather_annotation(activity, samples, template=None):
 
 def update_activity(args, activity, emoji="", description="", peak_line="", reorder_only=False,
                     map_style="", commute_fix=False, visibility_fix=False):
-    extra = {"WEATHER_EMOJI": emoji, "WEATHER_DESC": description, "WEATHER_EMOJI_FILE": "",
-             "WEATHER_DESC_FILE": "", "PEAK_LINE": peak_line, "MAP_STYLE": map_style,
-             "STRAVA_COMMUTE_FIX": "1" if commute_fix else "0",
-             "STRAVA_VISIBILITY_FIX": "1" if visibility_fix else "0",
-             "YES": "1", "DRY_RUN": "1" if args.dry_run else "0",
-             "STRAVA_REORDER_ONLY": "1" if reorder_only else "0",
-             "REORDER_SUMMITBAG": "1" if args.reorder_summitbag else "0",
-             "WEATHER_TEMPLATE_FILE": args.template or ""}
-    with tempfile.TemporaryDirectory(prefix="strava-activity-") as directory:
-        snapshot = Path(directory) / "activity.json"
-        fd = os.open(snapshot, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(activity, output, ensure_ascii=False)
-        extra["STRAVA_SYNC_ACTIVITY_FILE"] = str(snapshot)
-        result = invoke("show" if args.dry_run else "run", str(activity["id"]), extra)
-    if result.returncode not in (0, 2, 3):
-        raise script_error(result, "Strava 写入失败，未记录成功")
-    print(result.stdout.strip())
-    return {0: "updated", 2: "indoor", 3: "existing"}[result.returncode]
+    updates = build_updates(
+        activity, template=args.weather_template, title_config=args.title_config,
+        emoji=emoji, description=description, peak_line=peak_line,
+        reorder_enabled=args.reorder_summitbag, reorder_only=reorder_only, map_style=map_style,
+        commute_fix=commute_fix, visibility_fix=visibility_fix)
+    if not updates:
+        print("⏭️ 没有需要提交的变化，不更新")
+        return "existing" if reorder_only else "updated"
+    print_preview(activity, updates)
+    if args.dry_run:
+        print("→ DRY_RUN=1，仅预览不更新")
+        return "updated"
+    activity_id = activity_id_str(activity)
+    print(f"→ 正在更新活动 {activity_id} ...")
+    response = put_activity(activity_id, updates)
+    if activity_id_str(response) != activity_id:
+        raise SyncError("Strava 写入响应的活动 ID 不一致，未记录成功")
+    print("✅ 更新成功")
+    print("  name       :", response.get("name"))
+    print("  description:", response.get("description"))
+    return "updated"
 
 
 def get_streams(activity_id, multipoint=False):
@@ -510,6 +477,9 @@ def process_activity(args, activity_id, activities, force=False):
     if activity.get("trainer") or str(activity.get("sport_type", "")).startswith("Virtual"):
         print(f"⏭️ 活动 {activity_id} 为室内活动，跳过")
         return "indoor"
+    for key in ("name", "description", "sport_type"):
+        if activity.get(key) is not None and not isinstance(activity[key], str):
+            raise SyncError(f"Strava 活动字段 {key} 格式无效")
     # 覆盖范围（weather.override_gearaut 打开时）：越野跑 + 大于 20km 的骑行，
     # gearaut 已写天气也用轨迹多点算法重算替换；其余活动 gearaut 主写、我方兜底。
     override = (getattr(args, "override_gearaut", False)
@@ -667,7 +637,7 @@ def parse_args():
     try:
         config = load_config(ROOT)
     except ValueError as error:
-        parser.error(str(error))
+        parser.exit(1, f"❌ {error}\n")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--activity-id", help="只处理指定活动，不查询列表")
     scope.add_argument("--all", action="store_true", help="分页补扫全部历史")
@@ -686,6 +656,13 @@ def parse_args():
     parser.add_argument("--latitude", type=float, help="指定单条活动的纬度")
     parser.add_argument("--longitude", type=float, help="指定单条活动的经度")
     args = parser.parse_args()
+    try:
+        check_config(config)
+        read_json(ROOT / ".strava_tokens.json", private=True)
+    except ValueError as error:
+        parser.exit(1, f"❌ {error}\n")
+    args.title_config = config["title"]
+    args.usage = usage_tracker(config, ROOT) if args.activity_id is None else None
     args.lookback_days = config["sync"]["lookback_days"]
     args.map_style = config["map_style"]
     args.track_multipoint = config["weather"]["track_multipoint"]
@@ -736,7 +713,7 @@ def main():
                 return 0
             state_path = ROOT / ".strava_weather_state.json"
             state = load_state(state_path)
-            usage = usage_tracker() if args.activity_id is None else None
+            usage = args.usage
             require_budget(usage)
             selected = discover(args, state, state_path, int(dt.datetime.now(dt.timezone.utc).timestamp()), usage)
             completed, failures, cleared_404 = 0, 0, 0

@@ -47,8 +47,14 @@ printf 200
 '''
 
 WEATHER = '''
-import sys
-if sys.argv[0].endswith("strava_sync.py"):
+import os, sys
+
+def offline(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo"):
+        raise RuntimeError("Unexpected network request during benchmark")
+
+sys.addaudithook(offline)
+if sys.argv[0].endswith("strava_sync.py") and os.environ.get("SCENARIO") != "cached":
     import urllib.request
 
     def fetch(url, timeout):
@@ -61,10 +67,10 @@ if sys.argv[0].endswith("strava_sync.py"):
 
 
 def prepare(directory, revision):
-    files = subprocess.check_output(
-        ["git", "ls-tree", "--name-only", revision or "HEAD"], cwd=ROOT, text=True)
+    command = ["git", "ls-tree", "--name-only", revision] if revision else ["git", "ls-files"]
+    files = subprocess.check_output(command, cwd=ROOT, text=True)
     for name in files.splitlines():
-        if not (name.endswith((".py", ".sh")) or name == "config.default.json"):
+        if "/" in name or not (name.endswith((".py", ".sh")) or name == "config.default.json"):
             continue
         source = (subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=ROOT)
                   if revision else (ROOT / name).read_bytes())
@@ -122,7 +128,7 @@ def run(directory, name, ids):
     for path in directory.glob("write-*.json"):
         path.unlink()
     args = ["--all"] if len(ids) > 1 else ["--activity-id", str(ids[0])]
-    environment = {"PATH": f"{directory}:{os.environ['PATH']}", "PYTHONPATH": str(directory),
+    environment = {"PATH": f"{directory}:{os.environ['PATH']}", "PYTHONPATH": str(directory), "SCENARIO": name,
                    "TMPDIR": str(directory), "HOME": str(directory)}
     start = time.perf_counter()
     result = subprocess.run(["bash", "update_strava_weather.sh", "sync", *args], cwd=directory,
@@ -134,7 +140,8 @@ def run(directory, name, ids):
     calls = (directory / "calls").read_text().splitlines()
     requests = json.loads(usage.read_text())["read_daily"]
     expected = 0 if name == "cached" else len(ids)
-    if len(writes) != expected or requests != 3 * expected + int(len(ids) > 1):
+    weather = sum(line.startswith("weather ") for line in calls)
+    if len(writes) != expected or weather != expected or requests != 3 * expected + int(len(ids) > 1):
         raise AssertionError(f"{name}: unexpected write or request count")
     return seconds, (calls, writes, json.loads(state.read_text()), requests)
 
