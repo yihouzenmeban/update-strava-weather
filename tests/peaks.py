@@ -185,6 +185,22 @@ class DescriptionTest(unittest.TestCase):
         self.assertIn("我的备注", result)
         self.assertIn(self.WEATHER, result)
 
+    def test_insertion_only_needs_first_match_of_each_weather_layout(self):
+        from weather_template import WeatherTemplate
+        template = WeatherTemplate("气温 {t_min}°C")
+        custom = "气温 20°C\n" * 100
+        peak = "⛰️ 测试峰 (500 m)"
+
+        def matches(text):
+            yield template.pattern.search(text)
+            self.fail("插入山峰行只需定位首个天气块")
+
+        for body in (custom + self.WEATHER, self.WEATHER + "\n" + custom):
+            with patch.object(template, "pattern", wraps=template.pattern) as pattern:
+                pattern.finditer.side_effect = matches
+                result = peaks.update_peak_line("前言 (123 米)\n" + body, peak, template)
+            self.assertEqual(result, "前言 (123 米)\n" + peak + "\n" + body)
+
     def test_old_summitbag_removed(self):
         desc = ("备注\n⛰️ 老峰 (100 m)\n🌐 https://summitbag.com/x\n"
                 f"2025年累计爬升 999 m\n{self.WEATHER}")

@@ -102,6 +102,66 @@ git diff --check
 - **命令行复测。** `python3 tests/benchmark.py --scenario history --repeat 3`，基线 13.3749 秒，当前 1.3331 秒，提速 10.03 倍。两边都发出 51 次列表请求，零次 PUT，旧版状态迁移结果一致。该场景仅略高于目标，仍需复测波动。
 - **恢复能力。** 组合遍历 5 种已处理状态、3 种队列状态及两种强制标志，共 30 组入队结果与基线相同。模拟第 4 页失败时，前 2 页全部命中缓存，第 3 页新发现的活动已保存在磁盘。测试先观察到冗余写入 3 次，改动后只写首个非空页和第 3 页。
 
+## 12 月 27 日描述合并、标题与 webhook
+
+局部耗时为单次调用的微秒数。用 Python 3.15.2 在本机依次载入三个版本的 `weather_template.py`、`peaks.py` 和 `activity_update.py`，每轮正反交替，逐项核对返回值。表中取 7 轮 `timeit` 中位数，最后一列只比较本轮前后的耗时。单块代表日常输入，多块和长符号串用于压力测试。
+
+| 函数和输入 | 每轮次数 | 基线 37754f3 | 改前 de86474 | 改后 | 本轮倍数 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `build_updates`，1 块 | 2,000 | 7.62 | 7.79 | 5.71 | 1.36 |
+| `build_updates`，1,000 块 | 10 | 4,189 | 1,076 | 815 | 1.32 |
+| `weather_spans`，1,000 块 | 25 | 366.73 | 364.20 | 278.63 | 1.31 |
+| `reorder_summitbag`，1 块 | 4,000 | 3.73 | 3.75 | 2.07 | 1.81 |
+| `reorder_summitbag`，1,000 块 | 1 | 27,756 | 27,659 | 586 | 47.22 |
+| `update_peak_line`，1,000 块 | 10 | 1,482 | 1,494 | 890 | 1.68 |
+| `is_summitbag_line`，1 万字手记 | 50 | 471.12 | 471.31 | 80.27 | 5.87 |
+| 构造并渲染默认短标题 | 10,000 | 2.02 | 2.06 | 1.03 | 2.00 |
+| 构造并渲染自定义短标题 | 5,000 | 3.62 | 3.63 | 4.52 | 0.80 |
+| 自定义标题，128 个空格后缺少固定尾文 | 1 | 34,509 | 34,535 | 9.96 | 3,468 |
+| 自定义标题，前缀后 3,000 个晴天符号再接中文 | 1 | 92,383 | 52,961 | 73.08 | 725 |
+
+复测时用 `git show <版本>:<文件>` 提取上述模块及 `project_config.py` 到各自的空临时目录。在各目录中用以下合成输入复测。单块场景将 `desc` 的重复次数改为 1，并采用表中的每轮次数。天气模板预先构造，标题计时包含构造。微秒级单次耗时波动较大。
+
+```python
+from statistics import median
+from timeit import repeat
+from activity_update import build_updates
+from peaks import is_summitbag_line, update_peak_line
+from weather_template import TitleTemplate, WeatherTemplate, reorder_summitbag, weather_spans
+
+t = WeatherTemplate("气温 {t_min:.1f}°C")
+desc = "四公里的手写备注\n气温 20.0°C\n" * 1000 + "后记\n🏔️ 旧峰 (100 m)"
+peak = "⛰️ 新峰 (500 m)"
+def merge():
+    return build_updates({"name": "晨跑", "description": desc}, template=t,
+                         title_config={"enabled": True, "template": "{title} {emoji}"},
+                         emoji="🌞", description="气温 20.0°C", peak_line=peak)
+def measure(fn, count):
+    print(median(repeat(fn, number=count, repeat=7)) * 1e6 / count)
+
+measure(merge, 10)
+measure(lambda: weather_spans(desc, t), 25)
+measure(lambda: reorder_summitbag(desc, t), 1)
+measure(lambda: update_peak_line(desc, peak, t), 10)
+note = "手写路线记录和补给站" * 1000
+measure(lambda: is_summitbag_line(note), 50)
+measure(lambda: TitleTemplate("{title} {emoji}").render("合成路段 🌞", "🌙"), 10000)
+measure(lambda: TitleTemplate("{emoji} | {title} · 跑步").render("🌞 | 晨跑 · 跑步", "🌙"), 5000)
+measure(lambda: TitleTemplate("{title} {emoji} | 跑步").render("合成" + " " * 128 + "路", "🌙"), 1)
+measure(lambda: TitleTemplate("跑步｜{title} {emoji}").render("跑步｜" + "🌞" * 3000 + "路", "🌙"), 1)
+```
+
+- **备注与天气块。** 两个匹配器各自产生有序区间，保留顺序后排序，合并重叠时一并去重。独立旧版排序按行推进区间下标，跳过天气内部和普通备注的山峰识别。原先 182 行、60 块要访问区间 7,744 次，现在测试约束为每行平均不超过 4 次。仍需保存区间和拆分后的行，两个匹配器命中同一块时会暂存两份区间。
+- **同步插峰。** 筛掉旧行后只比较两种天气格式各自的首个匹配。整行移除时仅查找大小写不敏感的域名，不再尝试可选的协议和路径，只有山峰符号开头才查海拔。仍要逐行查年度爬升，手写内容符合旧数据整行删除规则时结果不变。独立排序的链接整行匹配仍与同步规则分开。
+- **标题。** 默认布局跳过解包正则构造。自定义布局先从不含天气占位符的一端匹配，再从另一端匹配，合并已由符号覆盖的可选空白。避免反复枚举标题和符号的切分位置，代价是反转标题的临时字符串和短自定义标题约 0.89 微秒的额外开销。旧版 4,000 个空格的用例在 5 秒保护上限内未完成，不将超时换算为倍数。
+- **验证。** 固定种子 `20261227`，与 `de86474` 对照 10,000 组混合换行、旧格式、重叠区间和手写前后记，核对定位、移除、错误、排序与插峰。另对照 100,000 组自定义标题的解包与渲染，全部相同。基线和改前版本在 UTC 19:05 之后均可能因“昨日 07:05”超过 36 小时而跳过本应入队的测试活动。两项测试改用两小时前的合成活动和相应天气采样，生产窗口不变。`bash tests/regression.sh` 通过 274 项 Python 测试和 8 项 Shell 检查。
+
+### webhook 派发复核
+
+用 `tests/webhook.py` 的临时接收器，保留 HTTP 回环、日志文件打开和真实子进程创建，模拟接收器日志。延迟设为零，同步目标及每个 hook 均换成仅核对参数后退出的临时 Bash 脚本。每次新建连接，POST 同一个合成 ID，从发送到读完 HTTP 200 计时，回收子进程后再发下一次。预热 2 次后取 31 次中位数。配置两个 hooks 的 update 为 0.32 ms，create 无 hooks 为 2.59 ms，create 加两个 hooks 为 5.58 ms。未计实际网络、延迟等待、后台同步或个人命令执行时间。
+
+另用模拟派发核对 0 秒与 120 秒延迟下的重复 create、错误配置和启动失败。每次有效 create 都独立派发同步并立即按序启动 hooks，单个启动失败不影响后续参数、工作目录、日志和独立会话。update、delete、非活动和空 ID 均未触发。保留现有接收器，合并事件会改变调用次数。大量 hooks 仍有逐个创建进程的成本。
+
 ## 后续核查
 
 - 离线 mock 的 webhook 处理约 0.015 ms，零延迟派发约 2.34 ms。合并派发会影响个人 hooks 调用次数，保留当前规则。配置进程内加载约 0.093 ms，单独导出到 Shell 约 46.75 ms。继续优先减少重复启动。

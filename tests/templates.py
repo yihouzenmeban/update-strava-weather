@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -67,6 +68,26 @@ class TemplateTests(unittest.TestCase):
                 self.assertEqual(template.render(first, "🌙"), template.render("晨跑", "🌙"))
         empty = TitleTemplate("{emoji} | {title}")
         self.assertEqual(empty.render(empty.render("晨跑", ""), ""), "| 晨跑")
+
+    def test_custom_title_preserves_fixed_symbols_on_both_edges(self):
+        from weather_template import TitleTemplate
+        cases = (("{emoji} ☀ {title} 🌞", "🌙☀晨跑🌞", "🥵 ☀ 晨跑 🌞"),
+                 ("{emoji} {title} ☀", "🌙 ☀", "🥵  ☀"),
+                 ("{{🌞}} {title} ☀ {emoji}", "{🌞}晨跑☀🌙", "{🌞} 晨跑 ☀ 🥵"),
+                 ("{emoji} | {title} · 跑步", "🌙\t|\t路线\n甲\t·跑步", "🥵 | 路线\n甲 · 跑步"))
+        for source, title, expected in cases:
+            self.assertEqual(TitleTemplate(source).render(title, "🥵"), expected)
+
+    def test_custom_title_handles_long_unmatched_whitespace(self):
+        # Bound a runaway regex in a child process without timing normal rendering.
+        code = """
+from weather_template import TitleTemplate
+title = "合成" + " " * 4000 + "路"
+print(TitleTemplate("{title} {emoji} | 跑步").render(title, "🌞"))
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True,
+                                text=True, stdout=subprocess.PIPE, timeout=5)
+        self.assertEqual(result.stdout, "合成" + " " * 4000 + "路 🌞 | 跑步\n")
 
     def test_disabled_title_preserves_the_complete_original(self):
         from weather_template import render_title
@@ -205,6 +226,31 @@ class TemplateTests(unittest.TestCase):
         weather = "⛰️ 跑山天气\n气温 1.0～2.0°C"
         self.assertEqual(reorder_summitbag("原备注\n" + weather + "\n" + MOUNTAINS, template),
                          "原备注\n" + MOUNTAINS + "\n" + weather)
+
+    def test_reorder_visits_weather_spans_in_one_pass(self):
+        class CountedSpans(list):
+            visits = 0
+
+            def __iter__(self):
+                for span in super().__iter__():
+                    self.visits += 1
+                    yield span
+
+            def __getitem__(self, key):
+                self.visits += 1
+                return super().__getitem__(key)
+
+        template = WeatherTemplate("气温 {t_min}°C\n⛰️ 气象站 (100 m)")
+        for nl in ("\n", "\r\n"):
+            block = nl.join(("气温 20.0°C", "⛰️ 气象站 (100 m)", "⛰️ 手写后记", ""))
+            body = block * 60
+            source = "前言" + nl + body + MOUNTAINS
+            spans = CountedSpans(weather_spans(source, template))
+            with patch("weather_template.weather_spans", return_value=spans):
+                result = reorder_summitbag(source, template)
+            self.assertEqual(result, "前言" + nl + MOUNTAINS + nl + body.rstrip("\r\n"))
+            self.assertLessEqual(spans.visits, 4 * len(source.splitlines()))
+            self.assertEqual(reorder_summitbag(result, template), result)
 
     def test_handwritten_prefix_stays_before_all_mountain_data(self):
         prefix = "⛰️ 今天的手写游记\n第一段描述\n\n第二段描述\n"

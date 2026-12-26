@@ -29,27 +29,57 @@ TITLE_EMOJI_TAIL = re.compile(TITLE_EMOJI_CHARACTERS + r'+$')
 TITLE_EMOJI_CLEANUP = re.compile(r'(?<!' + TITLE_EMOJI_CHARACTERS + ')' + TITLE_EMOJI_TAIL.pattern)
 
 
+def _title_edge(tokens):
+    # Spaces need no separate match next to emoji, which already include whitespace.
+    spaces, symbols = r"[ \t]*", TITLE_EMOJI_CHARACTERS + "*"
+    pattern = []
+    for token in tokens:
+        if token is None:
+            if pattern and pattern[-1] == spaces:
+                pattern.pop()
+            pattern.append(symbols)
+        elif token.isspace():
+            if not pattern or pattern[-1] not in (spaces, symbols):
+                pattern.append(spaces)
+        else:
+            pattern.append(re.escape(token))
+    return re.compile("".join(pattern))
+
+
 class TitleTemplate:
     def __init__(self, source):
         self.parts = title_template_parts(source)
         self.legacy_layout = source.strip() == "{title} {emoji}"
-        pattern = []
+        if self.legacy_layout:
+            return
+        prefix, suffix = [], []
+        edge = prefix
         for literal, field, _, _ in self.parts:
-            pattern.extend(r"[ \t]*" if part.isspace() else re.escape(part)
-                           for part in re.split(r"([ \t]+)", literal) if part)
+            edge.extend(part for part in re.split(r"([ \t]+)", literal) if part)
             if field == "title":
-                pattern.append(r"(?P<title>.*?)")
+                edge = suffix
             elif field == "emoji":
-                pattern.append("(?:" + TITLE_EMOJI_TAIL.pattern[:-1] + ")?")
-        self.pattern = re.compile("".join(pattern), re.S)
+                edge.append(None)
+        self.prefix = _title_edge(prefix)
+        # Reverse the suffix so both edges are anchored, with no search across the title.
+        self.suffix = _title_edge(token[::-1] if token else token for token in reversed(suffix))
+        self.emoji_first = None in prefix
+
+    def _unwrap(self, title):
+        # Reserve the fixed edge before letting the emoji consume overlapping symbols.
+        if self.emoji_first:
+            tail = self.suffix.match(title[::-1])
+            head = tail and self.prefix.match(title, 0, len(title) - tail.end())
+        else:
+            head = self.prefix.match(title)
+            tail = head and self.suffix.match(title[::-1], 0, len(title) - head.end())
+        return title[head.end():len(title) - tail.end()] if head and tail else title
 
     def render(self, title, emoji):
         if self.legacy_layout:
             base = TITLE_EMOJI_CLEANUP.sub("", title)
             return (base + " " + emoji).strip() if emoji else base
-        # Unwrap this layout before rendering it again, so prefixes do not stack.
-        matched = self.pattern.fullmatch(title)
-        base = matched.group("title") if matched else title
+        base = self._unwrap(title)
         values = {"title": TITLE_EMOJI_CLEANUP.sub("", base), "emoji": emoji.strip()}
         return "".join(literal + (values[field] if field else "")
                        for literal, field, _, _ in self.parts).strip()
@@ -139,8 +169,10 @@ def load_template(path=None):
 
 def weather_spans(description, template=None):
     template = template if template is not None else load_template()
-    spans = sorted({match.span() for pattern in (LEGACY_BLOCK, template.pattern)
-                    for match in pattern.finditer(description or "")})
+    # Keep the two ordered runs for list.sort. Merging overlaps also removes duplicates.
+    spans = [match.span() for pattern in (LEGACY_BLOCK, template.pattern)
+             for match in pattern.finditer(description or "")]
+    spans.sort()
     merged = []
     for start, end in spans:
         if merged and start < merged[-1][1]:
@@ -148,6 +180,12 @@ def weather_spans(description, template=None):
         else:
             merged.append((start, end))
     return merged
+
+
+def first_weather_start(description, template=None):
+    template = template if template is not None else load_template()
+    matches = (LEGACY_BLOCK.search(description), template.pattern.search(description))
+    return min((match.start() for match in matches if match), default=None)
 
 
 def has_weather(description, template=None):
@@ -187,24 +225,31 @@ def reorder_summitbag(description, template=None, enabled=True):
     newline = "\r\n" if "\r\n" in description else "\n"
     remaining, mountains = [], []
     offset, insertion = 0, 0
+    first_start, first_end = spans[0]
+    span_index = 0
     prefix_mountain, needs_move = False, False
     for line in description.splitlines(keepends=True):
         end = offset + len(line)
-        if offset == spans[0][0]:
+        if offset == first_start:
             insertion = len(remaining)
+        # Both lines and merged weather blocks are ordered and non-overlapping.
+        while span_index < len(spans) and spans[span_index][1] <= offset:
+            span_index += 1
+        inside_weather = span_index < len(spans) and spans[span_index][0] < end
         text = line.strip()
-        elevation = re.search(r"[（(]\s*\d[\d,.]*\s*(?:m|米)\s*[）)]", text)
-        summit_link = re.fullmatch(r"(?:🌐\s*)?(?:https?://)?(?:www\.)?summitbag\.com(?:[/?#]\S*)?", text)
-        is_mountain = bool(summit_link or (elevation and (text.startswith(("⛰", "🏔")) or "summitbag.com" in text)))
-        inside_weather = any(offset < stop and end > start for start, stop in spans)
-        if is_mountain and not inside_weather:
+        is_mountain = False
+        if not inside_weather and (text.startswith(("⛰", "🏔")) or "summitbag.com" in text):
+            elevation = re.search(r"[（(]\s*\d[\d,.]*\s*(?:m|米)\s*[）)]", text)
+            summit_link = re.fullmatch(r"(?:🌐\s*)?(?:https?://)?(?:www\.)?summitbag\.com(?:[/?#]\S*)?", text)
+            is_mountain = bool(summit_link or elevation)
+        if is_mountain:
             mountains.append(line if line.endswith("\n") else line + newline)
-            if offset >= spans[0][1]:
+            if offset >= first_end:
                 needs_move = True
             else:
                 prefix_mountain = True
         else:
-            if offset < spans[0][0] and text and prefix_mountain:
+            if offset < first_start and text and prefix_mountain:
                 needs_move = True
             remaining.append(line)
         offset = end

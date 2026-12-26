@@ -33,9 +33,8 @@ EXIT_RADIUS_M = 1000
 # Names that mean "no usable name"; such peaks are never displayed.
 BAD_NAMES = frozenset({"", "?????", "未命名山峰", "未命名", "Unnamed", "Unnamed Peak"})
 
-# Lines belonging to the old summitbag integration; removed, never re-added.
-SUMMITBAG_LINK = re.compile(
-    r"(?:🌐\s*)?(?:https?://)?(?:www\.)?summitbag\.com(?:[/?#]\S*)?", re.I)
+# A match anywhere removes the whole line, regardless of URL prefix or path.
+SUMMITBAG_LINK = re.compile(r"summitbag\.com", re.I)
 YEAR_CLIMB = re.compile(r"年\s*(?:累计\s*)?爬升|年度爬升|total\s*climb", re.I)
 
 
@@ -199,10 +198,10 @@ def is_summitbag_line(text):
     stripped = text.strip()
     if not stripped:
         return False
-    if SUMMITBAG_LINK.search(stripped) or YEAR_CLIMB.search(stripped):
+    if ("." in stripped and SUMMITBAG_LINK.search(stripped)) or YEAR_CLIMB.search(stripped):
         return True
-    elevation = re.search(r"[（(]\s*\d[\d,.]*\s*(?:m|米)\s*[）)]", stripped)
-    return bool(elevation and stripped.startswith(("⛰", "🏔")))
+    return (stripped.startswith(("⛰", "🏔"))
+            and bool(re.search(r"[（(]\s*\d[\d,.]*\s*(?:m|米)\s*[）)]", stripped)))
 
 
 def update_peak_line(description, peak_line, template=None):
@@ -215,7 +214,7 @@ def update_peak_line(description, peak_line, template=None):
     - Weather block and everything else kept verbatim.
     - Idempotent: same peak_line twice does not duplicate.
     """
-    from weather_template import weather_spans  # deferred: keeps import light
+    from weather_template import first_weather_start  # deferred: keeps import light
     description = description or ""
     newline = "\r\n" if "\r\n" in description else "\n"
     trailing_nl = newline if description.endswith(("\n", "\r")) else ""
@@ -235,16 +234,15 @@ def update_peak_line(description, peak_line, template=None):
         return body.rstrip("\r\n") + trailing_nl
 
     # 2) Recompute weather position on the filtered text.
-    spans = weather_spans(body, template)
+    weather_start = first_weather_start(body, template)
     peak_with_nl = peak_line.strip() + newline
-    head = body.rstrip("\r\n")
-    if not spans:
+    if weather_start is None:
+        head = body.rstrip("\r\n")
         # 峰行直接接在用户备注后；描述为空时不产生前导空行
         return (head + newline + peak_with_nl.rstrip("\r\n") + trailing_nl) if head \
             else peak_with_nl.rstrip("\r\n") + trailing_nl
 
     # 3) Insert right before the weather block.
-    weather_start = spans[0][0]
     head, tail = body[:weather_start].rstrip("\r\n"), body[weather_start:]
     text = (head + newline if head else "") + peak_with_nl + tail
     text = re.sub(r"(\r?\n){3,}", newline * 2, text)

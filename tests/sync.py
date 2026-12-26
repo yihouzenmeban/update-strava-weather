@@ -1071,8 +1071,16 @@ class SyncTests(SyncFixture):
         self.assertEqual(set(json.loads(self.state.read_text())["activities"]), {"123"})
 
 
+    def prepare_recent_title_activity(self):
+        # Yesterday at 07:05 UTC can fall outside the 36-hour title window.
+        start = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=2)).replace(second=0, microsecond=0)
+        self.activity.update(distance=10033.0, start_date=start.isoformat(),
+                             start_date_local=start.replace(tzinfo=None).isoformat() + "Z")
+        sample = start.timestamp()
+        self.scenario["weather"]["minutely_15"]["time"] = [sample, sample + 900, sample + 1800]
+
     def test_title_pending_records_recent_activity(self):
-        self.activity["distance"] = 10033.0
+        self.prepare_recent_title_activity()
         self.assert_success(self.sync("--activity-id", "123"))
         pending = json.loads((self.directory / ".strava_title_pending.json").read_text())
         self.assertEqual(set(pending["entries"]), {"123"})
@@ -1080,7 +1088,7 @@ class SyncTests(SyncFixture):
         self.assertEqual(pending["entries"]["123"]["distance"], 10033.0)
 
     def test_title_pending_skips_dry_run(self):
-        self.activity["distance"] = 10033.0
+        self.prepare_recent_title_activity()
         self.assert_success(self.sync("--activity-id", "123", "--dry-run"))
         self.assertFalse((self.directory / ".strava_title_pending.json").exists())
 
