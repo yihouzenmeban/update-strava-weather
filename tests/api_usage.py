@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise Strava API usage tracking: logging, daily reset, 15-min window, reserves."""
 
+import fcntl
 import importlib.util
 import json
 import multiprocessing
@@ -9,6 +10,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +43,28 @@ def log_concurrently(path, start):
 
 
 class UsageTest(unittest.TestCase):
+    def test_malformed_entries_keep_valid_counts_and_legacy_timestamps(self):
+        now = 1760900000
+        usage = tracker(now)
+        usage.path.write_text(json.dumps({
+            "daily_date": usage._utc_date(now), "read_daily": 1799,
+            "window": [now - 900, now - 1, [now - 2, True], [], None, "invalid"],
+        }))
+        usage.log_call("GET")
+        status = usage.get_status()
+        self.assertEqual(status["read_daily_used"], 1800)
+        self.assertEqual(status["read_15min_used"], 3)
+        self.assertFalse(usage.check_budget()[0])
+
+    def test_load_failure_releases_lock_for_next_request(self):
+        usage = tracker()
+        usage.path.write_text("{}")
+        with patch.object(api_usage.json, "load", side_effect=RuntimeError("read interrupted")):
+            with self.assertRaises(RuntimeError):
+                usage.get_status()
+        with open(str(usage.path) + ".lock", "r+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def test_get_counts_read(self):
         t = tracker()
         t.log_call("GET", "/athlete/activities")

@@ -13,6 +13,7 @@ fast429=0
 while [ "$round" -lt "$MAX_ROUNDS" ]; do
   round=$((round + 1))
   echo "===== [$(date '+%F %T')] 第 $round/$MAX_ROUNDS 轮 sync --all 开始 =====" >> "$LOG"
+  log_start=$(wc -c < "$LOG")
   start_ts=$(date +%s)
   ./update_strava_weather.sh sync --all >> "$LOG" 2>&1
   code=$?
@@ -24,7 +25,9 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     fast429=0
     continue
   fi
-  if tail -30 "$LOG" | grep -q "已有 sync 正在运行"; then
+  # 只检查本轮新增的日志，避免上一轮撞锁或授权失败影响本轮判断。
+  round_tail=$(tail -c "+$((log_start + 1))" "$LOG" | tail -n 30)
+  if [[ "$round_tail" == *"已有 sync 正在运行"* ]]; then
     echo "撞锁，等待 ${BACKFILL_LOCK_RETRY_SECONDS}s 后重试" >> "$LOG"
     sleep "$BACKFILL_LOCK_RETRY_SECONDS"
     continue
@@ -40,7 +43,7 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     fast429=0
     continue
   fi
-  if tail -20 "$LOG" | grep -q "完成授权"; then
+  if [[ "$round_tail" == *"完成授权"* ]]; then
     echo "授权失效，停止重试，请手动 login" >> "$LOG"
     break
   fi

@@ -19,6 +19,7 @@ starting and during processing; the webhook path (--activity-id) is exempt.
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import stat
 import sys
@@ -72,17 +73,26 @@ class UsageTracker:
                 data = None
             if not isinstance(data, dict) or data.get("daily_date") != today:
                 data = self._empty(today)
-            data.setdefault("read_daily", 0)
-            data.setdefault("window", [])
             data.pop("overall_daily", None)  # 旧记量文件的 overall 计数已废弃
             # prune 15-min window; 条目为时间戳，兼容旧格式 [ts, is_read]
             cutoff = now - WINDOW_SECONDS
-            data["window"] = [e[0] if isinstance(e, list) else e for e in data["window"]
-                              if (e[0] if isinstance(e, list) else e) > cutoff]
+            window = data.get("window")
+            recent = []
+            if isinstance(window, list):
+                for entry in window:
+                    stamp = entry[0] if isinstance(entry, list) and entry else entry
+                    if type(stamp) in (int, float) and cutoff < stamp < math.inf:
+                        recent.append(stamp)
+            data["window"] = recent
+            if type(data.get("read_daily")) is not int or data["read_daily"] < 0:
+                data["read_daily"] = len(recent)
             return data, fd
         except OSError:
             os.close(fd)
             return self._empty(today), None
+        except BaseException:
+            os.close(fd)
+            raise
 
     def _save(self, data, fd):
         if fd is None:
@@ -92,7 +102,7 @@ class UsageTracker:
             tmp_fd, tmp_path = tempfile.mkstemp(prefix=".strava_api_usage.", dir=self.path.parent)
             try:
                 with os.fdopen(tmp_fd, "w", encoding="utf-8") as out:
-                    json.dump(data, out)
+                    out.write(json.dumps(data))
                     out.flush()
                     os.fsync(out.fileno())
                 os.chmod(tmp_path, 0o600)

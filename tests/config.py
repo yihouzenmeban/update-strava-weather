@@ -266,6 +266,24 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((self.root / "calls").read_text().splitlines(), ["called", "called"])
         self.assertEqual((self.root / "sleeps").read_text().splitlines(), ["7"])
 
+    def test_backfill_retries_only_the_round_that_hit_the_lock(self):
+        for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):
+            shutil.copy2(ROOT / name, self.root)
+        self.write({"backfill": {"max_rounds": 3, "lock_retry_seconds": 12}})
+        (self.root / ".strava_weather_state.json").write_text('{"pending": {}}')
+        entry = self.root / "update_strava_weather.sh"
+        entry.write_text('#!/bin/bash\nif [[ ! -e calls ]]; then echo "已有 sync 正在运行"; fi\n'
+                         'echo called >> calls\n')
+        entry.chmod(0o755)
+        sleeper = self.root / "sleep"
+        sleeper.write_text('#!/bin/bash\necho "$1" >> sleeps\n')
+        sleeper.chmod(0o755)
+        subprocess.run(["bash", "backfill_all.sh"], cwd=self.root, check=True, timeout=10,
+                       env={"PATH": f'{self.root}:{os.environ["PATH"]}'})
+        self.assertEqual((self.root / "sleeps").read_text().splitlines(), ["12"])
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["called", "called"])
+        self.assertIn("补扫完成", (self.root / "backfill-all.log").read_text())
+
     def test_legacy_migration_preserves_credentials_hooks_and_existing_overrides(self):
         (self.root / "strava_config.sh").write_text(
             'CLIENT_ID="legacy-client"\nCLIENT_SECRET="synthetic-secret"\nREORDER_SUMMITBAG=0\n'
