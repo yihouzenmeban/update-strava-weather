@@ -36,6 +36,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from project_config import load_config
+from strava_api import read_strava
 from weather_template import WEATHER_EMOJIS
 
 ROOT = Path(__file__).resolve().parent
@@ -210,14 +211,18 @@ def match_garmin_activity(strava, records):
     或距离差 ≤1000 米。garmin_type 只作多个候选时的优先参考：
     类型一致的排在前面；没有类型一致的、或类型未知，也不影响匹配。
     返回命中的原始记录；无候选、或前两名完全平局（无法区分）返回 None。"""
+    return _match_normalized_garmin_activity(
+        strava, (normalize_garmin_record(record) for record in records or []))
+
+
+def _match_normalized_garmin_activity(strava, records):
     start = strava.get("start")
     distance_m = strava.get("distance_m")
     garmin_type = strava.get("garmin_type")
     if start is None or distance_m is None:
         return None
     candidates = []
-    for record in records or []:
-        normalized = normalize_garmin_record(record)
+    for normalized in records:
         if normalized is None:
             continue
         if normalized["start"].date() != start.date():
@@ -227,7 +232,7 @@ def match_garmin_activity(strava, records):
         if start_delta <= START_WINDOW_S or dist_delta <= DIST_WINDOW_M:
             type_mismatch = 0 if (garmin_type
                                  and normalized["type"] == garmin_type) else 1
-            candidates.append((type_mismatch, start_delta, dist_delta, record))
+            candidates.append((type_mismatch, start_delta, dist_delta, normalized["raw"]))
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -335,7 +340,7 @@ def report_failure(path, job_id, job_title, error, attempt=3):
     return entry
 
 
-# ---------------- Strava 读取（复用流水线的 shell 入口，自动刷新 token） ----------------
+# ---------------- Strava 读取（复用同步请求与令牌刷新） ----------------
 
 def activity_id_str(activity):
     """活动 ID 的规范字符串形式：Strava 2026-11-13 起在活动与运动员上加了 id_str
@@ -348,10 +353,7 @@ def activity_id_str(activity):
 
 
 def strava_read_strava(command, activity_id=None, extra=None, arguments=()):
-    """懒加载 strava_sync，避免与它互相导入。"""
-    sys.path.insert(0, str(ROOT))
-    import strava_sync
-    return strava_sync.read_strava(command, activity_id, extra=extra, arguments=arguments)
+    return read_strava(command, activity_id, extra=extra, arguments=arguments)
 
 
 def fetch_strava_activity(activity_id):
@@ -362,8 +364,7 @@ def fetch_strava_activity(activity_id):
         if "HTTP 404" in str(error):
             return None
         if "HTTP 429" in str(error):
-            # read_strava 的报错来自 shell 的 check_api_status，消息里的 HTTP 429
-            # 就是 -w "%{http_code}" 拿到的状态码，不是全文搜回包。
+            # check_api_status 只依据 curl 返回的 HTTP 状态码报错。
             raise StravaRateLimit(str(error)) from error
         raise
     return activity if isinstance(activity, dict) else None
@@ -429,7 +430,8 @@ def _http_status(error):
 class GarthActivityClient:
     """一侧佳明账号的活动改名客户端：records 是已拉取的原始记录列表
     （pull.py 形状或列表接口形状），find/current_name 只查缓存，
-    rename 发 PUT 并回读核验。"""
+    rename 发 PUT 并回读核验。日期和 ID 索引按需构建，替换 records 时失效，
+    名字始终读取原始记录以保留改名和续跑覆盖的结果。"""
 
     def __init__(self, domain, token_path, records=None):
         self.domain = domain
@@ -437,15 +439,45 @@ class GarthActivityClient:
         self.client = _build_garth_client(domain, token_path)
         self.records = list(records or [])
 
+    @property
+    def records(self):
+        return self._records
+
+    @records.setter
+    def records(self, records):
+        self._records = records
+        self._records_by_day = None
+        self._records_by_id = None
+
     def find(self, start, distance_m, garmin_type):
-        return match_garmin_activity(
+        if start is None or distance_m is None:
+            return None
+        if self._records_by_day is None:
+            by_day = {}
+            for record in self.records:
+                normalized = normalize_garmin_record(record)
+                if normalized is not None:
+                    by_day.setdefault(normalized["start"].date(), []).append({
+                        "start": normalized["start"], "distance_m": normalized["distance_m"],
+                        "type": normalized["type"], "raw": record})
+            self._records_by_day = by_day
+        return _match_normalized_garmin_activity(
             {"start": start, "distance_m": distance_m, "garmin_type": garmin_type},
-            self.records)
+            self._records_by_day.get(start.date(), ()))
+
+    def _records_with_id(self, activity_id):
+        if self._records_by_id is None:
+            by_id = {}
+            for record in self.records:
+                if isinstance(record, dict):
+                    key = str(record.get("activity_id", record.get("activityId")))
+                    by_id.setdefault(key, []).append(record)
+            self._records_by_id = by_id
+        return self._records_by_id.get(str(activity_id), ())
 
     def current_name(self, activity_id):
-        for record in self.records:
-            if str(record.get("activity_id", record.get("activityId"))) == str(activity_id):
-                return record.get("name", record.get("activityName"))
+        for record in self._records_with_id(activity_id):
+            return record.get("name", record.get("activityName"))
         return None
 
     def list_page(self, start, limit):
@@ -476,17 +508,15 @@ class GarthActivityClient:
         return records
 
     def _update_cached_name(self, activity_id, new_name):
-        for record in self.records:
-            if str(record.get("activity_id", record.get("activityId"))) == str(activity_id):
-                if "name" in record:
-                    record["name"] = new_name
-                if "activityName" in record:
-                    record["activityName"] = new_name
+        for record in self._records_with_id(activity_id):
+            if "name" in record:
+                record["name"] = new_name
+            if "activityName" in record:
+                record["activityName"] = new_name
 
     def _cached_index(self, activity_id):
-        for record in self.records:
-            if str(record.get("activity_id", record.get("activityId"))) == str(activity_id):
-                return record.get("_index")
+        for record in self._records_with_id(activity_id):
+            return record.get("_index")
         return None
 
     def _verify_cn(self, activity_id, new_name):

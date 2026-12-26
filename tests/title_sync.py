@@ -381,6 +381,67 @@ class SyncOneTest(unittest.TestCase):
         self.assertEqual(com.renames, [])
 
 
+class GarminRecordIndexTest(unittest.TestCase):
+    def _client(self, records):
+        with patch("title_sync._build_garth_client"):
+            return title_sync.GarthActivityClient("garmin.com", "unused.enc", records)
+
+    def test_batch_sync_normalizes_each_record_only_once(self):
+        records = [garmin_record(), garmin_record(
+            activity_id=102, start_local="2026-12-03 21:55:27")]
+        client = self._client(records)
+        with patch("title_sync.normalize_garmin_record",
+                   wraps=title_sync.normalize_garmin_record) as normalize:
+            for _ in range(2):
+                outcome = title_sync.sync_one(strava_activity(), client, None, dry_run=True)
+                self.assertEqual(outcome["com"], "would_rename")
+        self.assertEqual(normalize.call_count, len(records))
+
+    def test_id_index_preserves_first_duplicate_and_updates_live_records(self):
+        first = garmin_record(name="第一个名字")
+        first["_index"] = 7
+        second = {"activityId": 101, "activityName": "第二个名字", "_index": 8}
+        client = self._client([first, second])
+        self.assertEqual(client.current_name(101), "第一个名字")
+        self.assertEqual(client._cached_index("101"), 7)
+        client._update_cached_name(101, "新名字")
+        self.assertEqual((first["name"], second["activityName"]), ("新名字", "新名字"))
+        first["name"] = "续跑覆盖的名字"
+        self.assertEqual(client.current_name("101"), "续跑覆盖的名字")
+
+    def test_record_assignment_invalidates_date_and_id_indexes(self):
+        old = garmin_record()
+        client = self._client([old])
+        old_start = title_sync.garmin_start(old)
+        self.assertIs(client.find(old_start, 10030, "cycling"), old)
+        self.assertEqual(client.current_name(101), old["name"])
+        replacement = garmin_record(activity_id=202, name="替换记录",
+                                    start_local="2026-12-03 21:55:27")
+        client.records = [replacement]
+        self.assertIsNone(client.find(old_start, 10030, "cycling"))
+        self.assertIs(client.find(title_sync.garmin_start(replacement), 10030, "cycling"),
+                      replacement)
+        self.assertIsNone(client.current_name(101))
+        self.assertEqual(client.current_name(202), "替换记录")
+        with patch.object(client, "list_page", return_value=[]):
+            client.load_all_records()
+        self.assertIsNone(client.find(old_start, 10030, "cycling"))
+        self.assertIsNone(client.current_name(202))
+
+    def test_failed_index_build_is_retried_from_complete_snapshot(self):
+        records = [garmin_record(), garmin_record(
+            activity_id=202, start_local="2026-12-03 21:55:27")]
+        client = self._client(records)
+        normalized = [title_sync.normalize_garmin_record(record) for record in records]
+        activity = strava_activity(start="2026-12-03T13:55:27Z")
+        with patch("title_sync.normalize_garmin_record", side_effect=[
+                normalized[0], ValueError("synthetic parse failure"), *normalized]):
+            failed = title_sync.sync_one(activity, client, None, dry_run=True)
+            retried = title_sync.sync_one(activity, client, None, dry_run=True)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual((retried["status"], retried["com_id"]), ("would_rename", "202"))
+
+
 class VerifyRetryTest(unittest.TestCase):
     def _client(self, domain):
         client = title_sync.GarthActivityClient.__new__(title_sync.GarthActivityClient)
@@ -392,6 +453,7 @@ class VerifyRetryTest(unittest.TestCase):
 
     def test_com_verify_retries_after_stale_read(self):
         client = self._client("garmin.com")
+        client.records = [garmin_record(name="旧名")]
         fake = MagicMock()
         fake.connectapi.side_effect = [
             None, {"activityName": "旧名"}, {"activityName": "新名"}]
@@ -399,6 +461,7 @@ class VerifyRetryTest(unittest.TestCase):
         with patch("time.sleep") as sleep:
             self.assertTrue(client.rename(101, "新名"))
         self.assertEqual(fake.connectapi.call_count, 3)
+        self.assertEqual(client.current_name(101), "新名")
         sleep.assert_called_once_with(title_sync.VERIFY_DELAY_S)
 
     def test_cn_verify_retries_after_stale_list_read(self):
@@ -421,6 +484,7 @@ class VerifyRetryTest(unittest.TestCase):
 
     def test_verify_still_fails_after_retries(self):
         client = self._client("garmin.com")
+        client.records = [garmin_record(name="旧名")]
         fake = MagicMock()
         fake.connectapi.side_effect = [
             None, {"activityName": "旧名"}, {"activityName": "旧名"},
@@ -430,6 +494,7 @@ class VerifyRetryTest(unittest.TestCase):
             with self.assertRaises(title_sync.GarminError):
                 client.rename(101, "新名")
         self.assertEqual(fake.connectapi.call_count, 4)  # PUT + 3 次回读
+        self.assertEqual(client.current_name(101), "旧名")
 
 
 class FailureQueueTest(unittest.TestCase):
@@ -469,6 +534,8 @@ class RunBackfillIdsFileTest(unittest.TestCase):
         patches = [
             patch("title_sync.build_com_client", return_value=self.com),
             patch("title_sync.build_cn_client", return_value=self.cn),
+            patch("title_sync._backfill_config", return_value={}),
+            patch("title_backfill.time.sleep"),
             patch("api_usage.UsageTracker", tracker_cls),
         ]
         for p in patches:
