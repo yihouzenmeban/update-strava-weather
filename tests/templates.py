@@ -45,6 +45,18 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(template.render(" 晨跑 🌞", ""), " 晨跑")
         self.assertEqual(template.render("晨骑 🚴", "🌧️🥵"), "晨骑 🚴 🌧️🥵")
 
+    def test_title_cleanup_preserves_long_symbol_runs_and_unicode_boundaries(self):
+        from weather_template import TitleTemplate
+        symbols = "🌞\u2003️‍☀" * 1000
+        for source in ("{title} {emoji}", "跑步｜{title} {emoji}"):
+            template = TitleTemplate(source)
+            prefix = "跑步｜" if source.startswith("跑步｜") else ""
+            for title, expected in ((symbols + "路线", symbols + "路线"),
+                                    ("路线" + symbols, "路线"),
+                                    (symbols, ""), ("路线\n" + symbols, "路线")):
+                with self.subTest(source=source, title_end=title[-8:]):
+                    self.assertEqual(template.render(title, ""), prefix + expected)
+
     def test_custom_title_template_is_idempotent_and_updates_emoji(self):
         from weather_template import TitleTemplate
         for source in ("{emoji} | {title} · 跑步", "跑步｜{title} {emoji}", "{title}", "{{路线}} {title} {emoji}"):
@@ -92,6 +104,25 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(strip_weather(description, template).splitlines(), ["原备注", "后记"])
         self.assertFalse(has_weather("原备注\n气温 20°C", template))
 
+    def test_weather_presence_stops_after_the_first_complete_block(self):
+        template = WeatherTemplate("气温 {t_min:.1f}°C")
+        description = "气温 20.0°C\n" * 100
+        first = template.pattern.search(description)
+
+        def matches(text):
+            yield first
+            self.fail("天气存在性判断应在首个完整块后结束")
+
+        with patch.object(template, "pattern", wraps=template.pattern) as pattern:
+            pattern.finditer.side_effect = matches
+            self.assertTrue(has_weather(description, template))
+
+    def test_weather_presence_keeps_domain_shortcut_and_template_errors(self):
+        with patch("weather_template.load_template", side_effect=ValueError("模板错误")):
+            self.assertTrue(has_weather("原备注 www.gearaut.com"))
+            with self.assertRaisesRegex(ValueError, "模板错误"):
+                has_weather("")
+
     def test_template_literals_are_matched_literally_and_on_whole_lines(self):
         template = WeatherTemplate("天气[自定义].* {t_min:.1f}°C")
         self.assertTrue(has_weather("备注\n天气[自定义].* 2.0°C\n后记", template))
@@ -105,6 +136,27 @@ class TemplateTests(unittest.TestCase):
             legacy = "温度: 10°C - 12°C\n湿度: 60% - 70%\n" + signature
             description = "原备注\n" + legacy + "\n后记\n气温 1.0～2.0°C\nhttps://summitbag.com/example"
             self.assertEqual(strip_weather(description, template), "原备注\n后记\nhttps://summitbag.com/example")
+
+    def test_removing_many_blocks_copies_notes_in_one_pass(self):
+        class CountedDescription(str):
+            copied_characters = 0
+
+            def __getitem__(self, key):
+                result = super().__getitem__(key)
+                if isinstance(key, slice):
+                    type(self).copied_characters += len(result)
+                return type(self)(result)
+
+            def __add__(self, other):
+                return type(self)(super().__add__(other))
+
+        template = WeatherTemplate("气温 {t_min:.1f}°C")
+        for newline in ("\n", "\r\n"):
+            notes = "合成备注" * 1000 + newline
+            description = CountedDescription(notes + ("气温 20.0°C" + newline) * 20 + "后记")
+            CountedDescription.copied_characters = 0
+            self.assertEqual(strip_weather(description, template), notes + "后记")
+            self.assertLessEqual(CountedDescription.copied_characters, len(description) * 2)
 
     def test_legacy_english_gearaut_block_is_removed(self):
         # 2023 年 gearaut 英文旧格式与我方中文块并存时，两块都要能定位剥掉

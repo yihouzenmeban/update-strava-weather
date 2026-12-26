@@ -23,7 +23,10 @@ LEGACY_BLOCK = re.compile(
     r"Powered By www\.gearaut\.com)[ \t]*\r?$", re.M,
 )
 # Preserve the previous title cleanup behavior for the default template.
-TITLE_EMOJI_TAIL = re.compile(r'[\s️‍☀-➿\U0001F300-\U0001F5FF\U0001F900-\U0001F9FF]+$')
+TITLE_EMOJI_CHARACTERS = r'[\s️‍☀-➿\U0001F300-\U0001F5FF\U0001F900-\U0001F9FF]'
+TITLE_EMOJI_TAIL = re.compile(TITLE_EMOJI_CHARACTERS + r'+$')
+# Try only the start of each symbol run to avoid repeated suffix scans.
+TITLE_EMOJI_CLEANUP = re.compile(r'(?<!' + TITLE_EMOJI_CHARACTERS + ')' + TITLE_EMOJI_TAIL.pattern)
 
 
 class TitleTemplate:
@@ -42,12 +45,12 @@ class TitleTemplate:
 
     def render(self, title, emoji):
         if self.legacy_layout:
-            base = TITLE_EMOJI_TAIL.sub("", title)
+            base = TITLE_EMOJI_CLEANUP.sub("", title)
             return (base + " " + emoji).strip() if emoji else base
         # Unwrap this layout before rendering it again, so prefixes do not stack.
         matched = self.pattern.fullmatch(title)
         base = matched.group("title") if matched else title
-        values = {"title": TITLE_EMOJI_TAIL.sub("", base), "emoji": emoji.strip()}
+        values = {"title": TITLE_EMOJI_CLEANUP.sub("", base), "emoji": emoji.strip()}
         return "".join(literal + (values[field] if field else "")
                        for literal, field, _, _ in self.parts).strip()
 
@@ -149,18 +152,26 @@ def weather_spans(description, template=None):
 
 def has_weather(description, template=None):
     description = description or ""
-    return "www.gearaut.com" in description or bool(weather_spans(description, template))
+    if "www.gearaut.com" in description:
+        return True
+    template = template if template is not None else load_template()
+    return bool(template.pattern.search(description) or LEGACY_BLOCK.search(description))
 
 
 def strip_weather(description, template=None):
     description = description or ""
-    for start, end in reversed(weather_spans(description, template)):
+    remaining = []
+    offset = 0
+    for start, end in weather_spans(description, template):
+        remaining.append(description[offset:start])
         # Consume only the removed block's newline, preserving surrounding text.
         if description[end:end + 2] == "\r\n":
             end += 2
         elif description[end:end + 1] == "\n":
             end += 1
-        description = description[:start] + description[end:]
+        offset = end
+    remaining.append(description[offset:])
+    description = "".join(remaining)
     if "www.gearaut.com" in description:
         raise ValueError("检测到 www.gearaut.com，但无法定位旧天气块；请使用原模板或手动清理旧天气后重试")
     return description.strip()
