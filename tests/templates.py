@@ -150,6 +150,31 @@ print(TitleTemplate("{title} {emoji} | 跑步").render(title, "🌞"))
         self.assertFalse(has_weather("天气自定义 anything 2.0°C", template))
         self.assertFalse(has_weather("引用：天气[自定义].* 2.0°C", template))
 
+    def test_adjacent_fields_keep_valid_splits_and_surrounding_notes(self):
+        from peaks import update_peak_line
+        template = WeatherTemplate("天气 {t_min}{t_max}°C\n{emoji}{emoji} 完")
+        invalid = "天气 1.2°C\n🌞🌞 完\n"
+        self.assertFalse(has_weather(invalid, template))
+        for values in ("-1.20-3.40", "1.23", "１２"):
+            block = f"天气 {values}°C\r\n🌧️🥵 完"
+            desc = invalid + block + "\r\n后记"
+            self.assertTrue(has_weather(desc, template))
+            self.assertEqual(strip_weather(desc, template), invalid + "后记")
+            expected = invalid.rstrip("\n") + "\r\n新峰\r\n" + block + "\r\n后记"
+            self.assertEqual(update_peak_line(desc, "新峰", template), expected)
+
+    def test_adjacent_fields_reject_long_near_matches(self):
+        code = """
+from weather_template import WeatherTemplate, has_weather, strip_weather
+for field, value in (("{t_min}", "1"), ("{emoji}", "🌙"), ("{t_min}1", "1"), ("{emoji}🌙", "🌙")):
+    template = WeatherTemplate("天气 " + field * 4 + "!")
+    note = "天气 " + value * 4000 + "?"
+    print(has_weather(note, template), strip_weather(note, template) == note)
+"""
+        result = subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True,
+                                text=True, stdout=subprocess.PIPE, timeout=5)
+        self.assertEqual(result.stdout.splitlines(), ["False True"] * 4)
+
     def test_legacy_and_custom_blocks_are_removed_without_eating_notes(self):
         template = WeatherTemplate("气温 {t_min:.1f}～{t_max:.1f}°C")
         for signature in ("Powered By www.gearaut.com", "Not Powered By www.gearaut.com 👻",
