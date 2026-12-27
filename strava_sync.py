@@ -466,6 +466,28 @@ def map_style_for(args, activity):
     return config.get("no_power", "")
 
 
+def compute_weather(args, activity, activity_id, multipoint, activity_streams, track_points):
+    """算天气块（标题图标 + 描述块）；失败抛 SyncError，由调用方决定先写什么。"""
+    emoji = description = None
+    if multipoint and args.latitude is None:
+        # 所有运动统一算法：沿轨迹每 10 分钟一个点，起点/终点/最高/最低点
+        # 强制加入，每点取到达时刻的天气。轨迹不可用时退回起点单点。
+        try:
+            samples = select_track_samples(track_samples(activity_streams()))
+        except (SyncError, OSError, ValueError):
+            samples = []
+        if samples:
+            emoji, description = track_weather_annotation(activity, samples, args.weather_template)
+    if emoji is None:
+        location = coordinates([args.latitude, args.longitude]) if args.latitude is not None else coordinates(activity.get("start_latlng"))
+        if location is None:
+            location = next(iter(track_points()), None)
+        if location is None:
+            raise SyncError(f"活动 {activity_id} 无有效 GPS 坐标，请提供 --latitude 和 --longitude 后重试")
+        emoji, description = weather_annotation(activity, location, args.weather_template)
+    return emoji, description
+
+
 def process_activity(args, activity_id, activities, force=False):
     cached = activity_id in activities
     if not force and cached and (not args.reorder_summitbag or activities[activity_id] == "indoor"):
@@ -540,24 +562,23 @@ def process_activity(args, activity_id, activities, force=False):
             return None if cached else "existing"
     else:
         emoji = description = None
-        if multipoint and args.latitude is None:
-            # 所有运动统一算法：沿轨迹每 10 分钟一个点，起点/终点/最高/最低点
-            # 强制加入，每点取到达时刻的天气。轨迹不可用时退回起点单点。
-            try:
-                samples = select_track_samples(track_samples(activity_streams()))
-            except (SyncError, OSError, ValueError):
-                samples = []
-            if samples:
-                emoji, description = track_weather_annotation(activity, samples, args.weather_template)
-        if emoji is None:
-            location = coordinates([args.latitude, args.longitude]) if args.latitude is not None else coordinates(activity.get("start_latlng"))
-            if location is None:
-                location = next(iter(track_points()), None)
-            if location is None:
-                raise SyncError(f"活动 {activity_id} 无有效 GPS 坐标，请提供 --latitude 和 --longitude 后重试")
-            emoji, description = weather_annotation(activity, location, args.weather_template)
-        # 天气块与山峰、地图样式、通勤、可见性改动同一次 PUT 写入；
-        # 旧天气块（gearaut 或我方）在拼装时被替换，手写备注保留。
+        try:
+            emoji, description = compute_weather(args, activity, activity_id, multipoint,
+                                                 activity_streams, track_points)
+        except SyncError:
+            # 天气失败不连带山峰/通勤/可见性：先把这些改动写出去（地图样式
+            # 随这次写出，单独只有地图样式时不值得多发一次 PUT），
+            # 再抛错让活动留 pending，天气下轮重试时补上。
+            ancillary = build_updates(
+                activity, template=args.weather_template, title_config=args.title_config,
+                peak_line=peak_line, reorder_enabled=args.reorder_summitbag,
+                reorder_only=True, map_style=map_style, commute_fix=commute_fix,
+                visibility_fix=visibility_fix)
+            if set(ancillary) - {"selected_polyline_style"}:
+                update_activity(args, activity, peak_line=peak_line, reorder_only=True,
+                                map_style=map_style, commute_fix=commute_fix,
+                                visibility_fix=visibility_fix)
+            raise
         status = update_activity(args, activity, emoji, description, peak_line=peak_line,
                                  map_style=map_style, commute_fix=commute_fix,
                                  visibility_fix=visibility_fix)

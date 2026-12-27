@@ -796,6 +796,18 @@ class SyncTests(SyncFixture):
         self.assertEqual(self.requests()[-1]["method"], "PUT")
         self.assertFalse(any(entry["kind"] == "weather" for entry in self.requests()))
 
+    def test_weather_failure_still_writes_peak_line_and_keeps_pending(self):
+        # 天气查询失败不能连带山峰行：山峰/地图等改动先写，天气留 pending 重试
+        self.scenario["activity"] = dict(self.activity, description="原备注\n" + MOUNTAINS)
+        self.scenario["weather_error"] = True
+        result = self.sync("--activity-id", "123")
+        self.assertNotEqual(result.returncode, 0)
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0]["body"]["description"], "原备注")
+        self.assertNotIn("温度", puts[0]["body"]["description"])
+        self.assertEqual(json.loads(self.state.read_text())["pending"], {"123": False})
+
     def test_invalid_reorder_setting_fails_before_requests(self):
         result = self.sync(REORDER_SUMMITBAG="invalid")
         self.assertNotEqual(result.returncode, 0)
