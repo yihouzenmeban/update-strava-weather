@@ -1,6 +1,7 @@
 """Strava data requests shared by sync, title lookup and the read-only CLI."""
 
 from collections import ChainMap
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -85,19 +86,17 @@ def request(config, method, endpoint, *, body=None, allow_missing=False, interac
     token = access_token(config, interactive, report_to=sys.stderr if interactive else None)
     http = config["http"]
     base = config["strava"]["api_base_url"].rstrip("/")
-    with tempfile.TemporaryDirectory(prefix="strava-request-") as directory:
-        response = Path(directory) / "response.json"
-        response.touch(mode=0o600)
+    workdir = tempfile.TemporaryDirectory(prefix="strava-request-") if body is not None else nullcontext()
+    with workdir as directory:
         command = ["curl", "-q", "-sS", "--connect-timeout", str(http["connect_timeout_seconds"]),
                    "--max-time", str(http["request_timeout_seconds"]), "--header", "@-",
-                   "-X", method, "-o", str(response), "-w", "%{http_code}", f"{base}/{endpoint}"]
+                   "-X", method, "-w", r"\n%{http_code}", f"{base}/{endpoint}"]
         if body is not None:
-            path = Path(directory) / "body.json"
-            path.touch(mode=0o600)
-            path.write_text(json.dumps(body, ensure_ascii=False), encoding="utf-8")
-            command.extend(["-H", "Content-Type: application/json; charset=utf-8", "--data-binary", f"@{path}"])
-        result = subprocess.run(command, input=f"Authorization: Bearer {token}\n",
-                                text=True, capture_output=True)
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as output:
+                output.write(json.dumps(body, ensure_ascii=False))
+            command.extend(["-H", "Content-Type: application/json; charset=utf-8",
+                            "--data-binary", f"@{output.name}"])
+        result = subprocess.run(command, input=f"Authorization: Bearer {token}\n".encode(), capture_output=True)
         tracker = usage_tracker(config)
         if tracker is not None:
             try:
@@ -107,13 +106,18 @@ def request(config, method, endpoint, *, body=None, allow_missing=False, interac
                 pass
         if result.returncode:
             raise SyncError("Strava API 网络请求失败")
-        code = result.stdout.strip()
+        # Check curl's trailer before decoding the body. Never echo malformed output.
+        if not re.fullmatch(rb"\n[0-9]{3}", result.stdout[-4:]):
+            raise SyncError("Strava API 未返回有效的 HTTP 状态码")
+        code = result.stdout[-3:].decode("ascii")
         if code == "404" and allow_missing:
             return {}
         check_api_status(code)
         try:
-            payload = json.loads(response.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
+            text = str(memoryview(result.stdout)[:-4], "utf-8")
+            del result  # Release the raw track before allocating the decoded points.
+            payload = json.loads(text)
+        except ValueError:
             raise SyncError("Strava API 返回了无效的 JSON 响应") from None
         if report_status:
             print(f"→ HTTP 状态码: {code}")

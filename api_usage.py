@@ -24,6 +24,7 @@ import os
 import stat
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -31,7 +32,18 @@ USAGE_FILE = ROOT / ".strava_api_usage.json"
 WINDOW_SECONDS = 900
 
 
+class _RecentWrite:
+    """Keep one descriptor alive while readers check the last atomic write."""
+
+    def __init__(self, fd):
+        self.fd = os.dup(fd)
+        weakref.finalize(self, os.close, self.fd)
+
+
 class UsageTracker:
+    # The request logger and the budget guard can be different instances.
+    _recent = None
+
     def __init__(self, path=None, config=None, now_fn=None):
         self.path = Path(path) if path is not None else USAGE_FILE
         self.config = config or self._load_config()
@@ -53,6 +65,22 @@ class UsageTracker:
     def _empty(self, today):
         return {"daily_date": today, "read_daily": 0, "window": []}
 
+    def _read_locked(self):
+        recent = UsageTracker._recent
+        if recent is not None:
+            try:
+                info = self.path.stat()
+                if (info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600
+                        and os.path.samestat(info, os.fstat(recent.fd))):
+                    # Read fresh bytes without sharing a file offset across forks.
+                    raw = os.pread(recent.fd, info.st_size + 1, 0)
+                    if len(raw) == info.st_size:
+                        return json.loads(raw.decode("utf-8"))
+            except OSError:
+                pass
+        with self.path.open(encoding="utf-8") as f:
+            return json.load(f)
+
     def _load(self, now):
         today = self._utc_date(now)
         try:
@@ -67,8 +95,7 @@ class UsageTracker:
             # Lock a stable inode: replacing the JSON must not replace the lock.
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                with self.path.open(encoding="utf-8") as f:
-                    data = json.load(f)
+                data = self._read_locked()
             except (ValueError, OSError):
                 data = None
             if not isinstance(data, dict) or data.get("daily_date") != today:
@@ -105,8 +132,13 @@ class UsageTracker:
                     out.write(json.dumps(data))
                     out.flush()
                     os.fsync(out.fileno())
+                    try:
+                        recent = _RecentWrite(out.fileno())
+                    except OSError:
+                        recent = None
                 os.chmod(tmp_path, 0o600)
                 os.replace(tmp_path, self.path)
+                UsageTracker._recent = recent
             finally:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)

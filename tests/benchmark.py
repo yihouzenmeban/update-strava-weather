@@ -23,10 +23,12 @@ set -eu
 read -r header
 [[ "$header" == "Authorization: Bearer offline" ]]
 method=GET
+output=
 while (( $# )); do
   case "$1" in
     -X) method=$2; shift ;;
     -o) output=$2; shift ;;
+    -w) format=$2; shift ;;
     --data-binary) body=${2#@}; shift ;;
     https://*) url=$1 ;;
   esac
@@ -37,21 +39,29 @@ case "$url" in
   */athlete/activities\?*)
     if [[ "$SCENARIO" == history ]]; then
       page=${url#*page=}
-      cat "list-${page%%&*}.json" > "$output"
+      payload="list-${page%%&*}.json"
     else
-      cat list.json > "$output"
+      payload=list.json
     fi
     ;;
-  */streams\?*) cat streams.json > "$output" ;;
+  */streams\?*) payload=streams.json ;;
   */activities/*)
     id=${url##*/}
     if [[ "$method" == PUT ]]; then
       cat "$body" >> "write-$id.json"
     fi
-    cat "activity-$id.json" > "$output" ;;
+    payload="activity-$id.json" ;;
   *) exit 1 ;;
 esac
-printf 200
+if [[ -n "$output" ]]; then
+  [[ "$format" == '%{http_code}' ]]
+  cat "$payload" > "$output"
+  printf 200
+else
+  [[ "$format" == '\n%{http_code}' ]]
+  cat "$payload"
+  printf '\n200'
+fi
 '''
 
 WEATHER = '''

@@ -57,7 +57,6 @@ EOF
 #!/usr/bin/env python3
 import json
 import os
-from pathlib import Path
 import sys
 
 args = sys.argv[1:]
@@ -73,7 +72,8 @@ elif "/activities/1" in url:
         "原备注\n" + weather + "活动后的重要备注\nhttps://summitbag.com/example")}
 else:
     raise AssertionError(f"unexpected URL: {url}")
-Path(args[args.index("-o") + 1]).write_text(json.dumps(payload))
+assert args[args.index("-w") + 1] == r"\n%{http_code}"
+print(json.dumps(payload))
 print("200", end="")
 PY
   chmod +x "$work_dir/bin/curl"
@@ -122,7 +122,6 @@ EOF
 import json
 import os
 import sys
-from pathlib import Path
 from urllib.parse import parse_qs
 
 args = sys.argv[1:]
@@ -164,8 +163,8 @@ else:
 if status != "200":
     body = {"message": "Request failed"}
 payload = "not json" if mode == "invalid-json" else json.dumps(body, ensure_ascii=False)
-Path(args[args.index("-o") + 1]).write_text(payload)
-assert "-w" in args
+assert args[args.index("-w") + 1] == r"\n%{http_code}"
+print(payload)
 print(status, end="")
 PY
   chmod +x "$work_dir/bin/curl"

@@ -46,17 +46,14 @@ if url.endswith("/oauth/token"):
     print(json.dumps({"access_token": "dummy-new-access-token",
                       "refresh_token": "dummy-new-refresh-token", "expires_at": 4102444800}))
     sys.exit(0)
-output = Path(args[args.index("-o") + 1])
 runtime = Path(os.environ["TMPDIR"]).resolve()
-if runtime not in output.resolve().parents:
-    record()
-    sys.exit(98)  # Do not let an unfixed script write to shared /tmp paths.
-entry["directory_mode"] = stat.S_IMODE(output.parent.stat().st_mode)
 if data:
     expected = json.loads(Path(".strava_tokens.json").read_text())["access_token"]
     assert data.strip() == "Authorization: Bearer " + expected
 if "--data-binary" in args:
     body = Path(args[args.index("--data-binary") + 1][1:])
+    assert runtime in body.resolve().parents
+    entry["body_directory_mode"] = stat.S_IMODE(body.parent.stat().st_mode)
     entry["body_mode"] = stat.S_IMODE(body.stat().st_mode)
     entry["body"] = json.loads(body.read_text())
 activity = {"id": 123, "name": "晨跑", "description": "原备注", "sport_type": "Run"}
@@ -66,8 +63,17 @@ if os.environ.get("MOCK_REORDER") == "1":
     activity.update(sport_type="TrailRun", description=(
         "原备注\n温度: 10°C - 12°C\nPowered By www.gearaut.com\nhttps://summitbag.com/example"))
 payload = [activity] if "/athlete/activities?" in url else activity
-output.write_text(json.dumps(payload))
-entry["file_mode"] = stat.S_IMODE(output.stat().st_mode)
+if "-o" in args:
+    output = Path(args[args.index("-o") + 1])
+    if runtime not in output.resolve().parents:
+        record()
+        sys.exit(98)  # Never write outside the test directory.
+    entry["directory_mode"] = stat.S_IMODE(output.parent.stat().st_mode)
+    output.write_text(json.dumps(payload))
+    entry["file_mode"] = stat.S_IMODE(output.stat().st_mode)
+else:
+    assert args[args.index("-w") + 1] == r"\n%{http_code}"
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
 record()
 statuses = os.environ.get("MOCK_STATUS", "200").split(",")
 attempt = len(Path("requests.jsonl").read_text().splitlines()) - 1
@@ -139,6 +145,20 @@ class ScriptSecurityTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)[0]["id"], 123)
         self.assertIn("令牌仍有效，跳过刷新", result.stderr)
 
+    def test_read_command_keeps_multiline_response_in_pipe_and_errors_private(self):
+        result = self.run_script("update_strava_weather.sh", "list")
+        self.assert_success(result)
+        self.assertEqual(json.loads(result.stdout)[0]["description"], "原备注")
+        self.assertNotIn("-o", self.requests()[0]["args"])
+        for status, expected in (("429", "HTTP 429"), ("bad-status", "状态码")):
+            result = self.run_script("update_strava_weather.sh", "list", MOCK_STATUS=status)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(expected, result.stderr)
+            self.assertNotIn("原备注", result.stderr)
+            self.assertNotIn("bad-status", result.stderr)
+        self.assertEqual(json.loads((self.directory / ".strava_api_usage.json").read_text())["read_daily"], 3)
+
     def test_invalid_expiry_stops_before_refresh(self):
         self.token_file.write_text(json.dumps({
             "access_token": ACCESS, "refresh_token": REFRESH, "expires_at": "1+2",
@@ -174,7 +194,8 @@ class ScriptSecurityTests(unittest.TestCase):
         self.assertEqual([entry["method"] for entry in self.requests()], ["POST", "GET", "PUT"])
         self.assertEqual(json.loads((self.directory / ".strava_api_usage.json").read_text())["read_daily"], 2)
         for entry in self.requests()[1:]:
-            self.assertEqual((entry["directory_mode"], entry["file_mode"]), (0o700, 0o600))
+            self.assertNotIn("-o", entry["args"])
+        self.assertEqual(self.requests()[-1]["body_directory_mode"], 0o700)
         self.assertEqual(self.requests()[-1]["body_mode"], 0o600)
         self.assertEqual(list(self.runtime.iterdir()), [])
         for value in (SECRET, ACCESS, REFRESH, "dummy-new-access-token", "dummy-new-refresh-token"):

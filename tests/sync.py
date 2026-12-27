@@ -74,7 +74,8 @@ elif "/streams?" in url:
 else:
     payload = details[activity_id]
     status = str(scenario.get("get_status_by_id", {}).get(activity_id, 200))
-Path(args[args.index("-o") + 1]).write_text(json.dumps(payload))
+assert args[args.index("-w") + 1] == r"\n%{http_code}"
+print(json.dumps(payload))
 with log.open("a") as output:
     output.write(json.dumps(entry) + "\n")
 print(status, end="")

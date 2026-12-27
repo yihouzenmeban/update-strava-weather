@@ -43,6 +43,35 @@ def log_concurrently(path, start):
 
 
 class UsageTest(unittest.TestCase):
+    def test_reused_usage_file_reads_live_counts_and_follows_replacement(self):
+        now = 1760900000
+        writer = tracker(now)
+        reader = api_usage.UsageTracker(writer.path, CONFIG, now_fn=lambda: now)
+        writer.log_call("GET")
+        data = json.loads(writer.path.read_text())
+        data["read_daily"] = 1800
+        writer.path.write_text(json.dumps(data))
+        with patch.object(Path, "open", wraps=writer.path.open) as opened:
+            self.assertFalse(reader.check_budget()[0])
+            self.assertEqual(opened.call_count, 0)
+
+        replacement = writer.path.with_suffix(".new")
+        data["read_daily"] = 1799
+        replacement.write_text(json.dumps(data))
+        os.replace(replacement, writer.path)
+        self.assertTrue(reader.check_budget()[0])
+        writer.log_call("PUT")
+        self.assertEqual(json.loads(writer.path.read_text())["read_daily"], 1800)
+
+    def test_usage_file_reuse_failure_keeps_durable_counts(self):
+        usage = tracker(1760900000)
+        with patch.object(api_usage.os, "dup", side_effect=OSError("no spare descriptor")):
+            usage.log_call("GET")
+        usage.log_call("PUT")
+        with patch.object(api_usage.os, "pread", side_effect=OSError("read failed")):
+            self.assertEqual(usage.get_status()["read_daily_used"], 2)
+        self.assertEqual(json.loads(usage.path.read_text())["read_daily"], 2)
+
     def test_malformed_entries_keep_valid_counts_and_legacy_timestamps(self):
         now = 1760900000
         usage = tracker(now)
