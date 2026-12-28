@@ -58,7 +58,6 @@ FAILURE_JOB_TITLE = "Strava 标题同步"
 FAILURE_QUEUE_PATH = Path("~/workspace/failure-queue/failed.jsonl").expanduser()
 DEFAULT_LOG_DIR = Path("~/workspace/strava-title-sync").expanduser()
 GARMIN_PROJECT = Path(os.environ.get("GARMIN_PROJECT", "~/workspace/garmin-sync-coros")).expanduser()
-GARMIN_SCRIPTS = GARMIN_PROJECT / "scripts"
 COM_TOKEN_PATH = GARMIN_PROJECT / "db/accounts/account_a/garth_token.enc"
 CN_TOKEN_PATH = GARMIN_PROJECT / "db/accounts/account_a_cn/garth_token.enc"
 PULL_PY = Path("~/workspace/garmin-data/pull.py").expanduser()
@@ -359,9 +358,8 @@ def _garth_token_salt():
 def _build_garth_client(domain, token_path):
     """新建独立 garth Client（不用全局 client，避免 COM/CN 域名互相覆盖）。
     读写一律用 client.connectapi（内部 api=True 才带 Authorization）。"""
-    sys.path.insert(0, str(GARMIN_SCRIPTS))
-    from garmin.garth_auth import load_garth
-    from garmin.garth_token_store import read_encrypted_token
+    sys.path.insert(0, str(GARMIN_PROJECT))
+    from scripts.garmin.cn.garth_auth import load_garth, read_encrypted_token
     salt = _garth_token_salt()
     garth = load_garth()
     client = garth.Client()
@@ -525,8 +523,8 @@ class GarthActivityClient:
         return True
 
     def persist_token(self):
-        sys.path.insert(0, str(GARMIN_SCRIPTS))
-        from garmin.garth_token_store import write_encrypted_token
+        sys.path.insert(0, str(GARMIN_PROJECT))
+        from scripts.garmin.cn.garth_auth import write_encrypted_token
         write_encrypted_token(str(self.token_path), _garth_token_salt(), self.client.dumps())
 
 
