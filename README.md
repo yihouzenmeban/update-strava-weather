@@ -91,6 +91,10 @@ update-strava-weather/
 
 优先级：命令行参数 > 对应环境变量 > `config.local.json` > `config.default.json`。保留的配置环境变量为 `CLIENT_ID`、`CLIENT_SECRET`、`WEATHER_TEMPLATE_FILE`、`REORDER_SUMMITBAG`、`WEBHOOK_SYNC_DELAY_SECONDS`、`NGROK_DOMAIN`；其它字段通过 JSON 修改。`false`、`0` 和空数组不会被当作缺失。无效 JSON、未知字段和错误类型会报错，不会静默回退；可运行 `python3 project_config.py check` 离线校验，不输出配置值。
 
+旧版独立排序脚本的顶层 `reorder` 对象已停用。升级时可以保留该对象，脚本加载配置时会跳过它，生成 webhook 验证令牌时也会保留原有字段。当前山峰匹配开关为 `weather.reorder_summitbag`。
+
+`python3 project_config.py shell` 仅导出补扫、webhook 部署及订阅使用的公开设置。Strava 应用凭据由 Python 通过共享配置读取。
+
 ### Strava API 基址与活动 ID
 
 - 基址 `strava.api_base_url` 默认 `https://www.strava.com/api/v3`，全部 Strava 请求（天气标注、标题同步、令牌刷新、山峰排序）都走这一处配置。Strava 官方变更日志（2026-06-01 条目）写明新基址 `https://api-v3.strava.com` 自 2027-01-04 起可用，旧址未公布停用日期。

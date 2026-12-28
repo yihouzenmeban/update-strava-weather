@@ -24,7 +24,7 @@ ENVIRONMENT = {
     "NGROK_DOMAIN": ("ngrok", "domain"),
 }
 SHELL_FIELDS = {
-    **ENVIRONMENT,
+    "NGROK_DOMAIN": ENVIRONMENT["NGROK_DOMAIN"],
     "STRAVA_API_BASE_URL": ("strava", "api_base_url"),
     "HTTP_CONNECT_TIMEOUT_SECONDS": ("http", "connect_timeout_seconds"),
     "WEBHOOK_LISTEN_HOST": ("webhook", "listen_host"),
@@ -38,11 +38,14 @@ SHELL_FIELDS = {
 def private_open(path, flags=os.O_RDONLY, *, error_cls=ValueError,
                  error_message="文件必须为当前用户拥有的普通文件，不能使用链接"):
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise error_cls(error_message)
+        os.fchmod(fd, 0o600)
+    except BaseException:
         os.close(fd)
-        raise error_cls(error_message)
-    os.fchmod(fd, 0o600)
+        raise
     return fd
 
 
@@ -74,9 +77,7 @@ def read_json(path, private=False):
         if private:
             return {}
         raise ValueError(f"缺少默认配置：{path.name}") from None
-    except ValueError:
-        raise ValueError(f"无法读取 {path.name}：须为普通文件、不能使用链接，且内容须为有效 UTF-8 JSON") from None
-    except (OSError, UnicodeError):
+    except (OSError, ValueError):
         raise ValueError(f"无法读取 {path.name}：须为普通文件、不能使用链接，且内容须为有效 UTF-8 JSON") from None
 
 
@@ -86,6 +87,9 @@ def merge(base, overrides, prefix=""):
     result = copy.deepcopy(base)
     for key, value in overrides.items():
         name = f"{prefix}.{key}" if prefix else key
+        # 旧版独立排序脚本的配置仅在合并时跳过，写回 webhook 设置时保留原文中的字段。
+        if name == "reorder" and isinstance(value, dict):
+            continue
         if key not in base:
             raise ValueError(f"未知配置项：{name}")
         if isinstance(base[key], dict):
@@ -261,8 +265,7 @@ def main():
             config = load_config()
             if args.command == "shell":
                 for name, (section, key) in SHELL_FIELDS.items():
-                    value = config[section][key]
-                    value = str(int(value)) if type(value) is bool else str(value)
+                    value = str(config[section][key])
                     print(f"export {name}={shlex.quote(value)}")
             else:
                 print("配置校验通过。")

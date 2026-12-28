@@ -63,6 +63,16 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["sync"]["page_size"], 50)
         self.assertIn("{t_min:.2f}", config["weather"]["template"])
 
+    def test_legacy_reorder_settings_survive_webhook_setup(self):
+        legacy = {"page_size": 100, "request_interval_milliseconds": 0}
+        self.write({"reorder": legacy, "weather": {"reorder_summitbag": False}})
+        before = self.local.read_bytes()
+        self.assertFalse(self.load()["weather"]["reorder_summitbag"])
+        self.assertEqual(self.local.read_bytes(), before)
+        self.assertTrue(self.ensure_token())
+        self.assertEqual(json.loads(self.local.read_text())["reorder"], legacy)
+        self.assertTrue(self.load(environ={"REORDER_SUMMITBAG": "1"})["weather"]["reorder_summitbag"])
+
     def test_weather_multipoint_and_override_defaults(self):
         # 兜底多点采样默认开（对所有人都是改进）；覆盖 gearaut 默认关、个人配置打开
         config = self.load()["weather"]
@@ -137,7 +147,7 @@ class ConfigTests(unittest.TestCase):
     def test_invalid_config_is_reported_without_leaking_values(self):
         for data in ({"webhook": {"sync_delay_seconds": -1}}, {"webhook": {"sync_delay_seconds": True}},
                      {"sync": {"page_size": 0}}, {"weather": {"reorder_summitbag": "secret-value"}},
-                     {"unknown": "secret-value"}, {"strava": []}, []):
+                     {"unknown": "secret-value"}, {"strava": []}, {"reorder": 1}, []):
             with self.subTest(data=data):
                 self.write(data)
                 with self.assertRaises(ValueError) as caught:
@@ -173,6 +183,19 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "链接"):
             self.load()
 
+    def test_private_open_closes_descriptor_on_validation_error(self):
+        from project_config import private_open
+        self.write({})
+        for call in ("fstat", "fchmod"):
+            with self.subTest(call=call):
+                fd = os.open(self.local, os.O_RDONLY)
+                with patch("project_config.os.open", return_value=fd), \
+                        patch("project_config.os." + call, side_effect=PermissionError):
+                    with self.assertRaises(PermissionError):
+                        private_open(self.local)
+                with self.assertRaises(OSError):
+                    os.close(fd)
+
     def test_invalid_config_cannot_be_replaced_by_token_generation(self):
         self.local.write_text('[]')
         with self.assertRaises(ValueError):
@@ -189,12 +212,15 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(data["webhook"]["verify_token"], first)
         self.assertEqual(stat.S_IMODE(self.local.stat().st_mode), 0o600)
 
-    def test_shell_exports_preserve_literal_values_without_execution(self):
+    def test_shell_exports_only_public_settings_and_quotes_literals(self):
         shutil.copy2(ROOT / "project_config.py", self.root)
         value = "quote' $(touch unexpected) `touch unexpected`\nsecond line"
-        self.write({"strava": {"client_secret": value}})
+        self.write({"strava": {"api_base_url": value, "client_secret": "synthetic-value"},
+                    "ngrok": {"domain": "example.invalid"}, "webhook": {"listen_port": 9876}})
         result = subprocess.run(["bash", "-c", 'set -e; settings=$(python3 project_config.py shell); '
-                                 'eval "$settings"; printf "%s" "$CLIENT_SECRET"'],
+                                 'eval "$settings"; printf "%s" "$STRAVA_API_BASE_URL"; '
+                                 'test -z "$CLIENT_SECRET" && test "$NGROK_DOMAIN" = example.invalid '
+                                 '&& test "$WEBHOOK_LISTEN_PORT" = 9876'],
                                 cwd=self.root, env={}, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, value)
