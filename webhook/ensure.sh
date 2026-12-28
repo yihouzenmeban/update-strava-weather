@@ -10,7 +10,10 @@ set -euo pipefail
 HOOK_DIR="$(cd "$(dirname "$0")" && pwd)"
 UNIT_DIR="/etc/systemd/system"
 SCRIPT_DIR="$(cd "$HOOK_DIR/.." && pwd)"
-source "$SCRIPT_DIR/strava_common.sh"
+umask 077
+config_exports=$(python3 "$SCRIPT_DIR/project_config.py" shell) || exit 1
+eval "$config_exports"
+unset config_exports
 
 if [[ -z "${NGROK_DOMAIN:-}" ]]; then
   echo "请在 config.local.json 的 ngrok.domain 中填写 ngrok 保留域名" >&2

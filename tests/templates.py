@@ -12,7 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from weather_template import WeatherTemplate, has_weather, load_template, reorder_summitbag, strip_weather, weather_spans
+from weather_template import WeatherTemplate, has_weather, load_template, strip_weather, weather_spans
 
 
 VALUES = dict(t_min=22, t_max=26, at_min=32, at_max=36,
@@ -223,75 +223,6 @@ for field, value in (("{t_min}", "1"), ("{emoji}", "🌙"), ("{t_min}1", "1"), (
         self.assertEqual(len(spans), 1)
         start, end = spans[0]
         self.assertEqual(description[start:end], "气温 20.00°C")
-
-    def test_mountains_move_before_legacy_weather_without_changing_values(self):
-        weather = ("温度: 13.58°C - 21.48°C 体感温度: 13.60°C - 22.50°C\n"
-                   "湿度: 89% - 69% 风速: 2.98 km/h - 3.95 km/h\nPowered By www.gearaut.com")
-        self.assertEqual(reorder_summitbag(weather + "\n\n" + MOUNTAINS), MOUNTAINS + "\n" + weather)
-
-    def test_mountain_lines_and_domain_lines_move_together_preserving_notes_and_line_endings(self):
-        for newline in ("\n", "\r\n"):
-            with self.subTest(newline=newline):
-                weather = DEFAULT.replace("\n", newline)
-                mountains = newline.join(("⛰️ 馒头峪 (767 m)", "🏔️ Yangtai Shan (1,276 m)", "🌐 summitbag.com"))
-                description = newline.join(("原备注", weather, "重要后记", mountains, "最后的备注"))
-                expected = newline.join(("原备注", mountains, weather, "重要后记", "最后的备注"))
-                self.assertEqual(reorder_summitbag(description), expected)
-                self.assertEqual(reorder_summitbag(expected), expected)
-
-    def test_reorder_can_be_disabled_and_does_not_touch_unrelated_descriptions(self):
-        description = DEFAULT + "\n" + MOUNTAINS
-        self.assertEqual(reorder_summitbag(description, enabled=False), description)
-        for source in ("", "原备注\n" + MOUNTAINS, DEFAULT + "\n后记", MOUNTAINS + "\n" + DEFAULT):
-            with self.subTest(source=source):
-                self.assertEqual(reorder_summitbag(source), source)
-
-    def test_reorder_supports_custom_templates_and_keeps_weather_lines_in_place(self):
-        template = WeatherTemplate("⛰️ 跑山天气\n气温 {t_min:.1f}～{t_max:.1f}°C")
-        weather = "⛰️ 跑山天气\n气温 1.0～2.0°C"
-        self.assertEqual(reorder_summitbag("原备注\n" + weather + "\n" + MOUNTAINS, template),
-                         "原备注\n" + MOUNTAINS + "\n" + weather)
-
-    def test_reorder_visits_weather_spans_in_one_pass(self):
-        class CountedSpans(list):
-            visits = 0
-
-            def __iter__(self):
-                for span in super().__iter__():
-                    self.visits += 1
-                    yield span
-
-            def __getitem__(self, key):
-                self.visits += 1
-                return super().__getitem__(key)
-
-        template = WeatherTemplate("气温 {t_min}°C\n⛰️ 气象站 (100 m)")
-        for nl in ("\n", "\r\n"):
-            block = nl.join(("气温 20.0°C", "⛰️ 气象站 (100 m)", "⛰️ 手写后记", ""))
-            body = block * 60
-            source = "前言" + nl + body + MOUNTAINS
-            spans = CountedSpans(weather_spans(source, template))
-            with patch("weather_template.weather_spans", return_value=spans):
-                result = reorder_summitbag(source, template)
-            self.assertEqual(result, "前言" + nl + MOUNTAINS + nl + body.rstrip("\r\n"))
-            self.assertLessEqual(spans.visits, 4 * len(source.splitlines()))
-            self.assertEqual(reorder_summitbag(result, template), result)
-
-    def test_handwritten_prefix_stays_before_all_mountain_data(self):
-        prefix = "⛰️ 今天的手写游记\n第一段描述\n\n第二段描述\n"
-        for newline in ("\n", "\r\n"):
-            with self.subTest(newline=repr(newline)):
-                source = MOUNTAINS + "\n" + prefix + DEFAULT + "\n🏔️ 山峰二 (919 m)"
-                expected = prefix + MOUNTAINS + "\n🏔️ 山峰二 (919 m)\n" + DEFAULT
-                self.assertEqual(reorder_summitbag(source.replace("\n", newline)), expected.replace("\n", newline))
-
-    def test_handwritten_mountain_emoji_note_is_not_treated_as_peak_data(self):
-        source = "手写前言\n" + DEFAULT + "\n⛰️ 今天走得很开心\n" + MOUNTAINS
-        self.assertEqual(reorder_summitbag(source), "手写前言\n" + MOUNTAINS + "\n" + DEFAULT + "\n⛰️ 今天走得很开心")
-
-    def test_correct_order_with_paragraph_spacing_is_unchanged(self):
-        source = "手写前言\n\n" + MOUNTAINS + "\n\n" + DEFAULT + "\n\n"
-        self.assertEqual(reorder_summitbag(source), source)
 
 
 if __name__ == "__main__":

@@ -88,7 +88,7 @@ class ScriptSecurityTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="strava-security-")
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
-        for name in ("update_strava_weather.sh", "reorder_summitbag.sh", "strava_common.sh", "strava_oauth.py",
+        for name in ("update_strava_weather.sh", "strava_oauth.py",
                      "weather_template.py", "project_config.py", "config.default.json", "api_usage.py",
                      "peaks.py", "activity_update.py", "strava_api.py", "strava_sync.py", "title_sync.py"):
             source = ROOT / name
@@ -119,9 +119,8 @@ class ScriptSecurityTests(unittest.TestCase):
     def run_script(self, script, *args, trace=False, input_text="", **environment):
         command = ["bash", "-x", script] if trace else ["bash", script]
         return subprocess.run(command + list(args), cwd=self.directory,
-                              env=dict(self.environment, MOCK_REORDER="1" if script == "reorder_summitbag.sh" else "0",
-                                       **environment), input=input_text,
-                              text=True, capture_output=True, timeout=15)
+                              env=dict(self.environment, MOCK_REORDER="0", **environment),
+                              input=input_text, text=True, capture_output=True, timeout=15)
 
     def requests(self):
         path = self.directory / "requests.jsonl"
@@ -130,14 +129,12 @@ class ScriptSecurityTests(unittest.TestCase):
     def assert_success(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
 
-    def test_existing_credentials_are_private_on_both_entrypoints(self):
-        for script, args in (("update_strava_weather.sh", ("list",)), ("reorder_summitbag.sh", ())):
-            with self.subTest(script=script):
-                for path in (self.token_file, self.directory / "config.local.json"):
-                    path.chmod(0o644)
-                self.assert_success(self.run_script(script, *args))
-                for path in (self.token_file, self.directory / "config.local.json"):
-                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+    def test_existing_credentials_are_private(self):
+        for path in (self.token_file, self.directory / "config.local.json"):
+            path.chmod(0o644)
+        self.assert_success(self.run_script("update_strava_weather.sh", "list"))
+        for path in (self.token_file, self.directory / "config.local.json"):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_read_command_reports_token_status_on_stderr_only(self):
         result = self.run_script("update_strava_weather.sh", "list")
@@ -168,16 +165,14 @@ class ScriptSecurityTests(unittest.TestCase):
         self.assertIn("令牌缓存无效", result.stderr)
         self.assertEqual(self.requests(), [])
 
-    def test_token_exchange_and_both_refresh_paths_save_private_tokens(self):
-        for script, args in (("update_strava_weather.sh", ("auth",)),
-                             ("update_strava_weather.sh", ("list",)),
-                             ("reorder_summitbag.sh", ())):
-            with self.subTest(script=script, args=args):
+    def test_token_exchange_and_refresh_save_private_tokens(self):
+        for args in (("auth",), ("list",)):
+            with self.subTest(args=args):
                 self.token_file.write_text(json.dumps({
                     "access_token": ACCESS, "refresh_token": REFRESH, "expires_at": 0,
                 }))
                 self.token_file.chmod(0o644)
-                result = self.run_script(script, *args, input_text="dummy-code\n")
+                result = self.run_script("update_strava_weather.sh", *args, input_text="dummy-code\n")
                 self.assert_success(result)
                 self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
                 self.assertEqual(json.loads(self.token_file.read_text())["refresh_token"],
@@ -202,15 +197,12 @@ class ScriptSecurityTests(unittest.TestCase):
             self.assertNotIn(value, result.stdout + result.stderr + json.dumps(self.requests()))
 
     def test_curl_arguments_and_shell_trace_do_not_expose_credentials(self):
-        for script, args in (("update_strava_weather.sh", ("auth",)),
-                             ("update_strava_weather.sh", ("get",)),
-                             ("reorder_summitbag.sh", ())):
-            with self.subTest(script=script, args=args):
+        for args in (("auth",), ("get",)):
+            with self.subTest(args=args):
                 self.token_file.write_text(json.dumps({
-                    "access_token": ACCESS, "refresh_token": REFRESH,
-                    "expires_at": 0 if script == "reorder_summitbag.sh" else 4102444800,
+                    "access_token": ACCESS, "refresh_token": REFRESH, "expires_at": 4102444800,
                 }))
-                result = self.run_script(script, *args, trace=True, ACTIVITY_ID="123", input_text="dummy-code\n")
+                result = self.run_script("update_strava_weather.sh", *args, trace=True, ACTIVITY_ID="123", input_text="dummy-code\n")
                 self.assert_success(result)
                 arguments = json.dumps([entry.get("args", []) for entry in self.requests()])
                 for value in (SECRET, ACCESS, REFRESH, "dummy-code", "dummy-new-access-token", "dummy-new-refresh-token"):
@@ -228,20 +220,18 @@ class ScriptSecurityTests(unittest.TestCase):
                 self.assertEqual([entry["method"] for entry in requests],
                                  ["GET", "PUT"] if status == "200" else ["GET"])
                 for entry in requests:
-                    self.assertEqual(entry["directory_mode"], 0o700)
-                    self.assertEqual(entry["file_mode"], 0o600)
+                    self.assertNotIn("-o", entry["args"])
                     if entry["method"] == "PUT":
+                        self.assertEqual(entry["body_directory_mode"], 0o700)
                         self.assertEqual(entry["body_mode"], 0o600)
                         self.assertEqual(entry["body"], {"name": "晨跑 🌞", "description": "原备注\n天气说明"})
                 self.assertEqual(list(self.runtime.iterdir()), [])
 
     def test_dry_run_prevents_writes_even_with_yes(self):
-        for script, args in (("update_strava_weather.sh", ()), ("reorder_summitbag.sh", ())):
-            with self.subTest(script=script):
-                (self.directory / "requests.jsonl").unlink(missing_ok=True)
-                self.assert_success(self.run_script(script, *args, ACTIVITY_ID="123", YES="1", DRY_RUN="1"))
-                self.assertTrue(self.requests())
-                self.assertTrue(all(entry["method"] == "GET" for entry in self.requests()))
+        (self.directory / "requests.jsonl").unlink(missing_ok=True)
+        self.assert_success(self.run_script("update_strava_weather.sh", ACTIVITY_ID="123", YES="1", DRY_RUN="1"))
+        self.assertTrue(self.requests())
+        self.assertTrue(all(entry["method"] == "GET" for entry in self.requests()))
 
     def test_manual_updates_send_only_changed_fields_and_skip_noop(self):
         for emoji, description, expected in (("", "天气说明", {"description": "原备注\n天气说明"}),
@@ -272,60 +262,13 @@ class ScriptSecurityTests(unittest.TestCase):
         self.assertIn("ID", result.stderr)
         self.assertEqual(self.requests(), [])
 
-    def test_reorder_still_writes_when_explicitly_enabled(self):
-        self.assert_success(self.run_script("reorder_summitbag.sh", YES="1"))
-        self.assertIn("PUT", [entry["method"] for entry in self.requests()])
-
-    def test_reorder_requests_share_usage_tracking(self):
-        self.assert_success(self.run_script("reorder_summitbag.sh", YES="1"))
-        usage = json.loads((self.directory / ".strava_api_usage.json").read_text())
-        self.assertEqual(usage["read_daily"], 3)
-        self.assertEqual([entry["method"] for entry in self.requests()], ["GET", "GET", "PUT"])
-
-    def test_reorder_preserves_retry_delays_in_one_process(self):
-        path = self.directory / "config.local.json"
-        config = json.loads(path.read_text())
-        config["reorder"] = {"rate_retry_seconds": 13, "error_retry_seconds": 7,
-                             "request_interval_milliseconds": 150, "write_interval_milliseconds": 350}
-        path.write_text(json.dumps(config))
-        (self.directory / "sitecustomize.py").write_text("""
-import sys, time
-from pathlib import Path
-if Path(sys.argv[0]).name != "curl":
-    with open("starts", "a") as log:
-        print("start", file=log)
-def sleep(seconds):
-    with open("sleeps", "a") as log:
-        print(seconds, file=log)
-time.sleep = sleep
-""")
-        result = self.run_script("reorder_summitbag.sh", YES="1", MOCK_STATUS="429,503,network,200")
-        self.assert_success(result)
-        self.assertEqual([item["method"] for item in self.requests()], ["GET"] * 5 + ["PUT"])
-        self.assertEqual((self.directory / "sleeps").read_text().splitlines(), ["13", "7", "7", "0.15", "0.35"])
-        self.assertEqual(json.loads((self.directory / ".strava_api_usage.json").read_text())["read_daily"], 6)
-        self.assertEqual(len((self.directory / "starts").read_text().splitlines()), 1)
-
-    def test_reorder_budget_pause_prevents_requests(self):
-        import datetime as dt
-        today = dt.datetime.now(dt.timezone.utc).date().isoformat()
-        (self.directory / ".strava_api_usage.json").write_text(json.dumps({
-            "daily_date": today, "read_daily": 1800, "window": [],
-        }))
-        result = self.run_script("reorder_summitbag.sh", YES="1")
-        self.assertEqual(result.returncode, 4, result.stderr + result.stdout)
-        self.assertEqual(self.requests(), [])
-
-    def test_reorder_and_read_use_shared_paging_defaults(self):
+    def test_read_uses_shared_paging_default(self):
         path = self.directory / "config.local.json"
         config = json.loads(path.read_text())
         config["strava"]["list_count"] = 7
-        config["reorder"] = {"page_size": 17, "request_interval_milliseconds": 0}
         path.write_text(json.dumps(config))
         self.assert_success(self.run_script("update_strava_weather.sh", "list"))
         self.assertIn("per_page=7", self.requests()[0]["url"])
-        self.assert_success(self.run_script("reorder_summitbag.sh"))
-        self.assertTrue(any("per_page=17" in entry["url"] for entry in self.requests()))
 
     def test_symlinked_token_cache_is_rejected_without_changing_target(self):
         target = self.directory / "other.json"
@@ -333,9 +276,8 @@ time.sleep = sleep
         target.chmod(0o644)
         before = target.read_bytes()
         self.token_file.symlink_to(target)
-        for script, args in (("update_strava_weather.sh", ("list",)), ("reorder_summitbag.sh", ())):
-            result = self.run_script(script, *args)
-            self.assertNotEqual(result.returncode, 0)
+        result = self.run_script("update_strava_weather.sh", "list")
+        self.assertNotEqual(result.returncode, 0)
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
         self.assertEqual(self.requests(), [])

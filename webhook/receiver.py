@@ -68,7 +68,22 @@ def sync_delay_seconds():
     return load_project_config(SYNC_SCRIPT.parent)["webhook"]["sync_delay_seconds"]
 
 
-SYNC_DELAY_SECONDS = sync_delay_seconds()
+SYNC_DELAY_SECONDS = CONFIG["sync_delay_seconds"]
+
+
+def _spawn_detached(command, log_path, label, cwd=None):
+    with open(log_path, "a", encoding="utf-8") as log_out:
+        try:
+            subprocess.Popen(
+                command,
+                stdout=log_out,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                cwd=str(cwd) if cwd else None,
+            )
+        except Exception:
+            log.exception("failed to spawn %s", label)
 
 
 def trigger_sync(activity_id):
@@ -82,21 +97,13 @@ def trigger_sync(activity_id):
         log.error("sync script missing: %s", SYNC_SCRIPT)
         return
     log.info("triggering sync for activity %s (%ss delay)", activity_id, SYNC_DELAY_SECONDS)
-    log_out = open(ROOT / "logs" / f"sync-{activity_id}.log", "a", encoding="utf-8")
-    try:
-        subprocess.Popen(
-            ["/bin/bash", "-c", 'sleep "$1"; exec "$2" sync --activity-id "$3"',
-             "delayed-sync", str(SYNC_DELAY_SECONDS), str(SYNC_SCRIPT), str(activity_id)],
-            stdout=log_out,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            cwd=str(SYNC_SCRIPT.parent),
-        )
-    except Exception:
-        log.exception("failed to spawn sync for activity %s", activity_id)
-    finally:
-        log_out.close()
+    _spawn_detached(
+        ["/bin/bash", "-c", 'sleep "$1"; exec "$2" sync --activity-id "$3"',
+         "delayed-sync", str(SYNC_DELAY_SECONDS), str(SYNC_SCRIPT), str(activity_id)],
+        ROOT / "logs" / f"sync-{activity_id}.log",
+        f"sync for activity {activity_id}",
+        cwd=SYNC_SCRIPT.parent,
+    )
 
 
 def trigger_hooks(activity_id):
@@ -130,20 +137,12 @@ def trigger_hooks(activity_id):
             continue
         safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:40]
         log.info("triggering hook %r for activity %s", name, activity_id)
-        log_out = open(ROOT / "logs" / f"hook-{safe_name}-{activity_id}.log", "a", encoding="utf-8")
-        try:
-            subprocess.Popen(
-                command,
-                stdout=log_out,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-                cwd=str(cwd) if cwd else None,
-            )
-        except Exception:
-            log.exception("failed to spawn hook %r for activity %s", name, activity_id)
-        finally:
-            log_out.close()
+        _spawn_detached(
+            command,
+            ROOT / "logs" / f"hook-{safe_name}-{activity_id}.log",
+            f"hook {name!r} for activity {activity_id}",
+            cwd=cwd,
+        )
 
 
 class Handler(BaseHTTPRequestHandler):

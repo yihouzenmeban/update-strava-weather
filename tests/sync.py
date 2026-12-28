@@ -126,7 +126,7 @@ class SyncFixture(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="strava-sync-")
         self.addCleanup(self.temporary.cleanup)
         self.directory = Path(self.temporary.name)
-        for name in ("update_strava_weather.sh", "strava_common.sh", "strava_sync.py", "weather_template.py",
+        for name in ("update_strava_weather.sh", "strava_oauth.py", "strava_sync.py", "weather_template.py",
                      "project_config.py", "config.default.json", "peaks.py", "api_usage.py", "activity_update.py",
                      "title_sync.py", "strava_api.py"):
             if (ROOT / name).exists():

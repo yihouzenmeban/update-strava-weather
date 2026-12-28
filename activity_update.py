@@ -3,11 +3,13 @@
 
 import json
 import os
+from pathlib import Path
 import re
 import sys
 
 from peaks import update_peak_line
 from project_config import load_config
+from strava_api import SyncError, activity_id_str, check_config, put_activity, read_strava
 from weather_template import load_template, render_title, strip_weather, translate_trailrun_title
 
 
@@ -67,45 +69,84 @@ def print_preview(activity, updates):
     print(updates.get("description", desc))
 
 
-def main(argv):
-    activity_path, body_path, activity_id = argv
-    try:
-        with open(activity_path, encoding="utf-8") as source:
-            activity = json.load(source)
-    except (OSError, ValueError):
-        print("❌ 无法读取有效活动数据", file=sys.stderr)
-        return 1
-    # ID 比对优先用 id_str（Strava 2026-11-13 起提供，供处理不了 64 位整数的应用使用），
-    # 缺失时回落到数字 ID 的字符串形式。
-    if not isinstance(activity, dict) or (activity.get("id_str") or str(activity.get("id"))) != activity_id:
-        print("❌ 活动 ID 与目标不一致或数据无效", file=sys.stderr)
-        return 1
+def _env_or_file(value_key, file_key):
+    path = os.environ.get(file_key, "")
+    if path and Path(path).is_file():
+        return Path(path).read_text(encoding="utf-8")
+    return os.environ.get(value_key, "")
 
+
+def manual_update(dry_run=False):
+    activity_id = os.environ.get("ACTIVITY_ID", "")
+    if not re.fullmatch(r"[1-9][0-9]*", activity_id):
+        print("❌ 请通过环境变量 ACTIVITY_ID 指定有效的活动 ID（正整数）", file=sys.stderr)
+        return 1
     reorder_only = os.environ.get("STRAVA_REORDER_ONLY") == "1"
     try:
         config = load_config()
+        check_config(config)
         template = load_template(os.environ.get("WEATHER_TEMPLATE_FILE"))
+        snapshot = os.environ.get("STRAVA_SYNC_ACTIVITY_FILE", "")
+        if snapshot:
+            try:
+                activity = json.loads(Path(snapshot).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                print("❌ 无法读取有效活动数据", file=sys.stderr)
+                return 1
+        else:
+            print(f"→ 拉取活动 {activity_id} 当前内容...")
+            activity = read_strava("get", activity_id, interactive=True)
+        if not isinstance(activity, dict) or activity_id_str(activity) != activity_id:
+            print("❌ 活动 ID 与目标不一致或数据无效", file=sys.stderr)
+            return 1
         updates = build_updates(
             activity, template=template, title_config=config["title"],
-            emoji=os.environ.get("WEATHER_EMOJI", ""), description=os.environ.get("WEATHER_DESC", ""),
-            peak_line=os.environ.get("PEAK_LINE", ""), reorder_enabled=os.environ.get("REORDER_SUMMITBAG") == "1",
+            emoji=_env_or_file("WEATHER_EMOJI", "WEATHER_EMOJI_FILE"),
+            description=_env_or_file("WEATHER_DESC", "WEATHER_DESC_FILE"),
+            peak_line=os.environ.get("PEAK_LINE", ""),
+            reorder_enabled=config["weather"]["reorder_summitbag"],
             reorder_only=reorder_only, map_style=os.environ.get("MAP_STYLE", ""),
             commute_fix=os.environ.get("STRAVA_COMMUTE_FIX") == "1",
-            visibility_fix=os.environ.get("STRAVA_VISIBILITY_FIX") == "1", force=os.environ.get("FORCE") == "1")
+            visibility_fix=os.environ.get("STRAVA_VISIBILITY_FIX") == "1",
+            force=os.environ.get("FORCE") == "1")
     except IndoorActivity as error:
         print(f"⏭️ {error}\n   如需清理已误标的旧天气标注，请加 FORCE=1")
         return 2
-    except ValueError as error:
+    except (SyncError, OSError, ValueError) as error:
         print(f"❌ {error}", file=sys.stderr)
         return 1
     if not updates:
         print("⏭️ 没有需要提交的变化，不更新")
         return 3 if reorder_only else 0
-    with open(body_path, "w", encoding="utf-8") as output:
-        json.dump(updates, output, ensure_ascii=False)
     print_preview(activity, updates)
-    return 0
+    if dry_run or os.environ.get("DRY_RUN") == "1":
+        print("→ DRY_RUN=1，仅预览不更新")
+        return 0
+    if os.environ.get("YES") != "1":
+        print()
+        try:
+            answer = input("→ 确认覆盖此活动？[y/N] ")
+        except EOFError:
+            answer = ""
+        if not re.fullmatch(r"[Yy]", answer.strip()):
+            print("❌ 已取消，未更新", file=sys.stderr)
+            return 1
+    print(f"→ 正在更新活动 {activity_id} ...")
+    try:
+        response = put_activity(activity_id, updates, interactive=True)
+    except (SyncError, OSError, ValueError) as error:
+        print(f"❌ {error}", file=sys.stderr)
+        return 1
+    if activity_id_str(response) == activity_id:
+        print("✅ 更新成功")
+        print("  name       :", response.get("name"))
+        print("  description:", response.get("description"))
+        return 0
+    print("❌ 失败:", json.dumps(response, ensure_ascii=False, indent=2), file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    os.umask(0o077)
+    mode = sys.argv[1] if len(sys.argv) > 1 else "run"
+    sys.exit(manual_update(dry_run=(mode == "show")))

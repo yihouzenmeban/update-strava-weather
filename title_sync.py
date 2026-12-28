@@ -11,10 +11,8 @@
 两边分类口径不同是常态（例如 Strava TrailRun 对佳明 hiking、Run 对
 trail_running）；类型只在多个候选时作优先参考。
 
-两个入口：
-- 本模块直接运行 = 每日同步：读 .strava_title_pending.json（流水线在
-  strava_sync.process_activity 里记），逐条处理，改完删条目。
-- title_backfill.py = 全量补扫：共用 sync_one，分页拉全部 Strava 活动。
+入口：直接运行本模块进行每日同步，读 .strava_title_pending.json（流水线在
+strava_sync.process_activity 里记），逐条处理，改完删条目。
 
 佳明侧用 garth（client.connectapi，内部 api=True 才带 Authorization；
 client.get("connectapi", ...) 不带 Authorization 会 403，绝不用）。
@@ -30,13 +28,12 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from project_config import load_config
-from strava_api import read_strava
+from project_config import atomic_write_json, load_config
+from strava_api import activity_id_str, read_strava
 from weather_template import WEATHER_EMOJIS
 
 ROOT = Path(__file__).resolve().parent
@@ -67,7 +64,6 @@ CN_TOKEN_PATH = GARMIN_PROJECT / "db/accounts/account_a_cn/garth_token.enc"
 PULL_PY = Path("~/workspace/garmin-data/pull.py").expanduser()
 ACTIVITY_LIST_PATH = "/activitylist-service/activities/search/activities"
 ACTIVITY_PATH = "/activity-service/activity/{activity_id}"
-PROFILE_PATH = "/userprofile-service/socialProfile"
 
 # Strava sport_type -> 佳明 activityType.typeKey（只认表里的，表外不匹配）。
 STRAVA_TO_GARMIN_TYPE = {
@@ -261,16 +257,7 @@ class PendingStore:
 
     def save(self, entries):
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=".strava_title_pending.", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as output:
-                json.dump({"version": 1, "entries": entries}, output, ensure_ascii=False, indent=2)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        atomic_write_json(self.path, {"version": 1, "entries": entries}, prefix=".strava_title_pending.")
 
     def record(self, activity):
         activity_id = activity_id_str(activity)
@@ -342,24 +329,10 @@ def report_failure(path, job_id, job_title, error, attempt=3):
 
 # ---------------- Strava 读取（复用同步请求与令牌刷新） ----------------
 
-def activity_id_str(activity):
-    """活动 ID 的规范字符串形式：Strava 2026-11-13 起在活动与运动员上加了 id_str
-    字段（官方变更日志原话：供处理不了 64 位整数的应用使用）。活动 ID 自 2020 年
-    起就是 64 位整数，本地一直按 Python 整数原样处理、无截断；这里优先用 id_str，
-    让字符串键与日志在任何环节都不依赖数值精度，缺失时回落到 str(id)。"""
-    if not isinstance(activity, dict):
-        return ""
-    return activity.get("id_str") or str(activity.get("id", ""))
-
-
-def strava_read_strava(command, activity_id=None, extra=None, arguments=()):
-    return read_strava(command, activity_id, extra=extra, arguments=arguments)
-
-
 def fetch_strava_activity(activity_id):
     """GET 单条 Strava 活动。404 返回 None；429 抛 StravaRateLimit。"""
     try:
-        activity = strava_read_strava("get", str(activity_id))
+        activity = read_strava("get", str(activity_id))
     except Exception as error:
         if "HTTP 404" in str(error):
             return None
@@ -368,24 +341,6 @@ def fetch_strava_activity(activity_id):
             raise StravaRateLimit(str(error)) from error
         raise
     return activity if isinstance(activity, dict) else None
-
-
-def list_strava_activities(before, page_size=200, after=0):
-    """分页拉 Strava 活动（最新在前）。返回全部活动列表。"""
-    activities = []
-    page = 1
-    while True:
-        batch = strava_read_strava("list", arguments=(str(page_size),), extra={
-            "STRAVA_PAGE": str(page), "STRAVA_AFTER": str(max(0, after)),
-            "STRAVA_BEFORE": str(before),
-        })
-        if not isinstance(batch, list):
-            raise TitleSyncError("Strava 活动列表格式无效")
-        activities.extend(batch)
-        if len(batch) < page_size:
-            break
-        page += 1
-    return activities
 
 
 # ---------------- 佳明 garth 客户端 ----------------

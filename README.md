@@ -21,9 +21,8 @@
 
 ```
 update-strava-weather/
-├── update_strava_weather.sh        主脚本
-├── strava_common.sh               Shell 授权、令牌刷新和手动更新请求
-├── strava_api.py                  同步及只读命令共用的 Strava 数据请求、校验和记量
+├── update_strava_weather.sh        主脚本（命令分发入口）
+├── strava_api.py                  Strava 授权、令牌刷新、数据请求与记量
 ├── strava_oauth.py                本地 OAuth 回调与 state 校验
 ├── strava_sync.py                 自动补齐天气、处理记录与并发锁
 ├── activity_update.py             活动变化字段计算与更新预览
@@ -34,7 +33,7 @@ update-strava-weather/
 ├── api_usage.py                   本地 API 用量与配额预留检查
 ├── config.default.json            全部默认配置，含天气模板（提交）
 ├── config.local.json              个人配置与密钥，只填覆盖项（gitignore）
-├── project_config.py              共享加载、校验和旧配置迁移
+├── project_config.py              共享加载、校验与私有文件/原子写入工具
 ├── .strava_tokens.json             令牌缓存（gitignore，自动生成）
 ├── .strava_weather_state.json      扫描进度、处理记录和待处理队列（gitignore，自动生成）
 ├── .strava_api_usage.json          本地 API 用量记录（gitignore，自动生成）
@@ -89,7 +88,6 @@ update-strava-weather/
 | `http` | 连接、Strava 请求及天气请求超时 |
 | `rate_limit` | read 的每日、15 分钟额度与批量操作预留，见下文配额说明 |
 | `backfill` | 历史补扫轮数及重试等待参数 |
-| `reorder` | 旧版独立文本排序脚本的分页、限流及请求间隔 |
 
 优先级：命令行参数 > 对应环境变量 > `config.local.json` > `config.default.json`。保留的配置环境变量为 `CLIENT_ID`、`CLIENT_SECRET`、`WEATHER_TEMPLATE_FILE`、`REORDER_SUMMITBAG`、`WEBHOOK_SYNC_DELAY_SECONDS`、`NGROK_DOMAIN`；其它字段通过 JSON 修改。`false`、`0` 和空数组不会被当作缺失。无效 JSON、未知字段和错误类型会报错，不会静默回退；可运行 `python3 project_config.py check` 离线校验，不输出配置值。
 
@@ -98,14 +96,6 @@ update-strava-weather/
 - 基址 `strava.api_base_url` 默认 `https://www.strava.com/api/v3`，全部 Strava 请求（天气标注、标题同步、令牌刷新、山峰排序）都走这一处配置。Strava 官方变更日志（2026-06-01 条目）写明新基址 `https://api-v3.strava.com` 自 2027-01-04 起可用，旧址未公布停用日期。
 - 切换：2027-01-04 新址上线后，先用新址实测一次（`./update_strava_weather.sh get` 读一条活动），确认通了再在 `config.local.json` 里加一行 `"strava": {"api_base_url": "https://api-v3.strava.com"}`；旧址在官方公布停用日期前一直可用，不用抢切。
 - 活动 ID：Strava 自 2020 年起已用 64 位整数 ID（当前活动 ID 已是 11 位、超过 32 位上限，脚本一直按原样处理、无截断）；2026-11-13 官方在活动与运动员上加了字符串字段 `id_str`，供处理不了 64 位整数的应用使用。脚本在比对 ID、记进度键时优先用 `id_str`，缺失时回落到数字 ID 的字符串形式。
-
-旧版本升级时运行一次：
-
-```bash
-python3 project_config.py migrate
-```
-
-迁移会合并旧 `strava_config.sh`、`webhook/config.sh`、`webhook/receiver_config.json`，将其引用的天气模板正文一并纳入新文件；已有新配置字段优先，保留验证令牌和个人 Hooks。原文件不删除，但运行入口只读取新配置；确认迁移后可自行归档旧文件。令牌缓存、同步状态和日志属于运行数据，继续独立存放；ngrok 的 authtoken 仍由其自身私有配置管理。
 
 ## 用法
 
@@ -169,7 +159,7 @@ Open-Meteo 默认直连。共享出口可按 [Muse 天气中转](MUSE.md#天气�
 
 Strava 标题（实时取）去掉 12 个天气/冷热 emoji（`weather_template.py` 的 `WEATHER_EMOJIS` 加 `🌥️`，其余一律不去）后，同步到佳明国际区和国区活动名，只改名、不动其它字段。Strava 的 `external_id` 是 `garmin_ping_xxx` 设备号、不是佳明活动 id，对应靠开始时间 + 距离匹配：同一天（两边都是北京时间墙钟），且开始时间差 ≤30 分钟或距离差 ≤1000 米即算同一趟；不再要求类型一致：两边分类口径不同是常态（例如 Strava TrailRun 对佳明 hiking、Run 对 trail_running、Workout 对 floor_climbing），类型只在多个候选时作优先参考（再按开始时间差、距离差排序；前两名完全平局则判无法区分、不自动改）。开始时间差几十分钟且距离差几公里的、或不是同一天的，仍不自动匹配，走人工选择流程。
 
-新活动：流水线处理成功、标题定稿后记入 `.strava_title_pending.json`（只记 36 小时内新活动，补扫旧活动不记），每天 10:00 由 `title_sync.py` 逐条同步，改完删条目；失败留缓存重试，3 次失败写统一失败队列。历史活动：`title_backfill.py` 从新到旧全量补扫，标题已一致的跳过不 PUT，每条落盘进度（`~/workspace/strava-title-sync/backfill-progress.json`），支持断点续跑；默认一批 100 条或 30 分钟。并行分片：`--ids-file` 只处理文件里的 Strava 活动列表（与分页二选一），配合 `--progress-file` 给每个 worker 单独的进度文件，多个 worker 可同时跑不同分片。佳明侧用 garth `client.connectapi`（国际区 `account_a`、国区 `account_a_cn` 的 token），改名最小体 `{"activityId", "activityName"}`，改完回读核验（国区读侧有几秒延迟，回读不一致时等 5 秒再读，最多 3 次）。
+新活动：流水线处理成功、标题定稿后记入 `.strava_title_pending.json`（只记 36 小时内新活动，补扫旧活动不记），每天 10:00 由 `title_sync.py` 逐条同步，改完删条目；失败留缓存重试，3 次失败写统一失败队列。佳明侧用 garth `client.connectapi`（国际区 `account_a`、国区 `account_a_cn` 的 token），改名最小体 `{"activityId", "activityName"}`，改完回读核验（国区读侧有几秒延迟，回读不一致时等 5 秒再读，最多 3 次）。
 
 ### 定时与手动调用
 
@@ -306,7 +296,7 @@ Strava 有新活动时官方把事件推送到你的回调地址，
 
 **防重复与更新规则：** 描述包含 `www.gearaut.com`，或完整匹配当前模板的固定文案、字段位置与换行，即视为已有天气。数值和天气 emoji 按类型匹配，不要求等于本次计算结果；同时兼容历史 gearaut / QWeather 天气块。只有标题 emoji 时仍会补齐描述。仅当 `weather.override_gearaut` 打开且活动在覆盖范围内（越野跑 `TrailRun`、大于 20 km 的骑行 `Ride`/`EBikeRide`）时例外：已有天气也用轨迹多点算法重算并替换天气块，不因 gearaut 跳过；默认关闭时所有活动一致，gearaut 主写、我方兜底。每次同步基于本次读取的数据判断，失败重试时重新读取并计算。同步写出的描述会清掉末尾换行：gearaut 天气块自带一个结尾换行，原样回传会在 Strava 里多出一行空白；只清末尾换行，不动天气内容与备注。
 
-何时重算及其它字段的合并行为见 [同步规则](#同步规则)。强制更新仅移除能定位的旧格式或当前模板天气块，保留前后备注；山峰行另按下述规则替换。若含域名但无法定位旧天气块，会报错而不追加。旧版 `reorder_summitbag.sh` 使用同一模板配置识别天气块。
+何时重算及其它字段的合并行为见 [同步规则](#同步规则)。强制更新仅移除能定位的旧格式或当前模板天气块，保留前后备注；山峰行另按下述规则替换。若含域名但无法定位旧天气块，会报错而不追加。
 
 建议个人模板保留 `www.gearaut.com` 署名，以便改版后仍能防重复。无署名的自定义模板只能按当前结构识别：修改固定文案或换行前，请保留旧模板，必要时手动清理旧天气块后再强制更新。
 
@@ -345,11 +335,11 @@ Powered By www.gearaut.com
 
 长期关闭可在 `config.local.json` 中合入 `"weather": {"reorder_summitbag": false}`，临时环境覆盖为 `REORDER_SUMMITBAG=0`；命令行优先级最高。
 
-低层手动天气更新入口不会计算山峰，使用调用方提供的 `PEAK_LINE`；默认空值在开启山峰功能时也会清理旧山峰行。保留的 `reorder_summitbag.sh` 是独立旧命令：只处理 `TrailRun`，将原有山峰文本移到天气前，不调用离线库，和当前 `sync` 的匹配行为不同；同一开关也控制此命令。
+低层手动天气更新入口不会计算山峰，使用调用方提供的 `PEAK_LINE`；默认空值在开启山峰功能时也会清理旧山峰行。
 
 ## API 用量与配额
 
-`strava_api.py` 和 `strava_common.sh` 的数据 API 请求会尽力记录到 `.strava_api_usage.json`，统一计入 read（2026-10-21 实测响应头结论：Strava 的 read 与 overall 两组 usage 恒等、限额又更低，读限额打满时 PUT 同样被 429，overall 永远不可能先触线，故记量只保留 read 两档）。旧版独立排序脚本也共用此鉴权、请求与用量记录。独立的 `.strava_api_usage.json.lock` 在读取、修改、原子替换 JSON 的整个过程持锁，避免并发写入丢计数；两个文件均保持私有权限并排除提交。它是本仓库的本地估计，不是 Strava 账户的权威计数；其它应用及网页操作的请求不自动计入，记录失败也不阻止请求。
+`strava_api.py` 的数据 API 请求会尽力记录到 `.strava_api_usage.json`，统一计入 read（2026-10-21 实测响应头结论：Strava 的 read 与 overall 两组 usage 恒等、限额又更低，读限额打满时 PUT 同样被 429，overall 永远不可能先触线，故记量只保留 read 两档）。独立的 `.strava_api_usage.json.lock` 在读取、修改、原子替换 JSON 的整个过程持锁，避免并发写入丢计数；两个文件均保持私有权限并排除提交。它是本仓库的本地估计，不是 Strava 账户的权威计数；其它应用及网页操作的请求不自动计入，记录失败也不阻止请求。
 
 ```bash
 python3 api_usage.py status    # 查看本地用量、预留与可用量；可能创建本地锁文件
@@ -358,7 +348,7 @@ python3 api_usage.py check     # 批量预留检查：通过返回 0，触线返
 
 额度及预留值统一配置在 `config.default.json` 的 `rate_limit`，按应用实际额度写入个人覆盖。日计数按 UTC 午夜（北京时间 08:00）重置，短窗口使用滚动 15 分钟估算。
 
-未指定 `--activity-id` 的批量 `sync`（含日期范围和 `--all`）在扫描前、每页列表请求前及每条活动前检查预留线；不预先保证整条活动的请求预算。触线输出 `⏸️` 并返回 `4`；已发现任务保留在队列，未完成的扫描不推进进度。旧版 `reorder_summitbag.sh` 在每次请求及重试前检查预算，触线同样返回 `4`；其 `reorder.rate_limit_floor` 作为短窗口的额外最低剩余额度，与共享预留取较大值。所有单 ID 同步均豁免此检查，包括 webhook 和手动调用，但仍受 Strava 实际限流约束。
+未指定 `--activity-id` 的批量 `sync`（含日期范围和 `--all`）在扫描前、每页列表请求前及每条活动前检查预留线；不预先保证整条活动的请求预算。触线输出 `⏸️` 并返回 `4`；已发现任务保留在队列，未完成的扫描不推进进度。所有单 ID 同步均豁免此检查，包括 webhook 和手动调用，但仍受 Strava 实际限流约束。
 
 看到暂停应等相应窗口恢复后再运行，不要拆成单 ID 绕过保护。`bash backfill_all.sh` 收到退出码 `4` 后，按 `backfill.rate_retry_seconds` 等待再重试，不立即重扫列表，也不计入快速失败次数。实际 HTTP 429 的退避是另一条错误路径。
 

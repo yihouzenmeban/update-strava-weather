@@ -4,8 +4,11 @@
 # 状态全部落在 .strava_weather_state.json，断点续传。
 cd "$(dirname "$0")" || exit 1
 set +x
+umask 077
 SCRIPT_DIR="$PWD"
-source "$SCRIPT_DIR/strava_common.sh"
+config_exports=$(python3 "$SCRIPT_DIR/project_config.py" shell) || exit 1
+eval "$config_exports"
+unset config_exports
 LOG=backfill-all.log
 MAX_ROUNDS="$BACKFILL_MAX_ROUNDS"
 round=0

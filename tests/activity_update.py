@@ -3,6 +3,7 @@
 
 import copy
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from activity_update import IndoorActivity, build_updates, main
+from activity_update import IndoorActivity, build_updates, manual_update
 from weather_template import WeatherTemplate
 
 
@@ -61,11 +62,14 @@ class ActivityUpdateTests(unittest.TestCase):
     def run_main(self, activity, activity_id):
         with tempfile.TemporaryDirectory() as directory:
             activity_path = Path(directory) / "activity.json"
-            body_path = Path(directory) / "body.json"
             activity_path.write_text(json.dumps(activity, ensure_ascii=False), encoding="utf-8")
-            with patch("activity_update.load_config", return_value={"title": self.title}), \
+            config = {"title": self.title, "weather": {"reorder_summitbag": False}}
+            env = {"ACTIVITY_ID": activity_id, "STRAVA_SYNC_ACTIVITY_FILE": str(activity_path), "DRY_RUN": "1"}
+            with patch.dict(os.environ, env, clear=False), \
+                    patch("activity_update.load_config", return_value=config), \
+                    patch("activity_update.check_config"), \
                     patch("activity_update.load_template", return_value=self.template):
-                return main([str(activity_path), str(body_path), activity_id])
+                return manual_update(dry_run=True)
 
     def test_main_accepts_id_str_match(self):
         activity = dict(self.activity, id_str="123")

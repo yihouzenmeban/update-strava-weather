@@ -2,10 +2,10 @@
 
 ## 项目结构与模块职责
 
-- `update_strava_weather.sh` 是命令入口，`strava_common.sh` 负责凭据与 HTTP 请求；`strava_oauth.py` 处理授权，`strava_sync.py` 负责活动发现、重试、并发锁和天气计算。
-- `activity_update.py` 根据活动快照计算变化字段并输出更新预览；`weather_template.py` 处理标题与天气块；`peaks.py` 使用 `peaks/` 的离线 SQLite 库匹配轨迹并替换山峰行。
+- `update_strava_weather.sh` 是薄命令入口，`strava_api.py` 负责 Strava 授权、令牌刷新、凭据校验与 HTTP 请求；`strava_oauth.py` 处理 OAuth 本地回调，`strava_sync.py` 负责活动发现、重试、并发锁和天气计算。
+- `activity_update.py` 根据活动快照计算变化字段、输出更新预览并处理手动更新；`weather_template.py` 处理标题与天气块；`peaks.py` 使用 `peaks/` 的离线 SQLite 库匹配轨迹并替换山峰行。
 - `api_usage.py` 记录本地 API 用量并为批量同步检查配额预留。
-- `project_config.py` 统一加载 `config.default.json` 与私有的 `config.local.json`，默认模板正文也在默认配置中。`backfill_all.sh` 提供历史补扫；`reorder_summitbag.sh` 是保留的旧版文本排序命令。
+- `project_config.py` 统一加载 `config.default.json` 与私有的 `config.local.json`（含共享的私有文件校验与原子 JSON 写入工具），默认模板正文也在默认配置中。`backfill_all.sh` 提供历史补扫。
 - `webhook/` 包含接收器、部署脚本和 systemd 模板；`tests/` 存放隔离回归测试。个人集成通过各机器的 webhook hooks 配置接入。
 
 ## Agent 入口与技能维护
@@ -22,9 +22,9 @@
 | 修改活动更新字段、描述合并、地图样式或通勤修正 | `activity_update.py`、`strava_sync.py`；`README.md` 的同步规则 | `python3 tests/activity_update.py`、`python3 tests/sync.py` |
 | 修改标题与天气模板 | `weather_template.py`；`README.md` 的模板说明 | `python3 tests/templates.py` |
 | 修改山峰匹配与山峰行替换 | `peaks.py`；`peaks/README.md` | `python3 tests/peaks.py`、`python3 tests/sync.py` |
-| 修改 API 用量与批量预留 | `api_usage.py`、`strava_common.sh`；`README.md` 的配额说明 | `python3 tests/api_usage.py` |
+| 修改 API 用量与批量预留 | `api_usage.py`、`strava_api.py`；`README.md` 的配额说明 | `python3 tests/api_usage.py` |
 | 修改 webhook | `webhook/README.md`；`webhook/receiver.py` | `python3 tests/webhook.py` |
-| 修改授权与凭据处理 | `strava_oauth.py`、`strava_common.sh`、`update_strava_weather.sh` | `python3 tests/security.py`、`bash tests/regression.sh auth` |
+| 修改授权与凭据处理 | `strava_oauth.py`、`strava_api.py`、`update_strava_weather.sh` | `python3 tests/security.py`、`bash tests/regression.sh auth` |
 
 安装、命令及用户可见行为以 `README.md` 为入口，[同步规则](README.md#同步规则)集中维护范围、缓存、重算和写入字段；离线库准备与算法见 `peaks/README.md`，webhook 通用部署见 `webhook/README.md`，Muse 平台差异见 `MUSE.md`。仅在处理相应接口任务时读取 `docs/` 的历史 API 观察记录，不据此扩大活动修改范围。技能只维护操作决策与结果处理，部署文档引用同步规则。
 
@@ -36,7 +36,7 @@
 
 ```bash
 bash tests/regression.sh                 # 完整离线回归
-bash -n update_strava_weather.sh strava_common.sh reorder_summitbag.sh backfill_all.sh webhook/ensure.sh
+bash -n update_strava_weather.sh backfill_all.sh webhook/ensure.sh
 git diff --check
 ```
 

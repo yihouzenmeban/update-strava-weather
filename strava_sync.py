@@ -10,27 +10,17 @@ import math
 import os
 from pathlib import Path
 import re
-import stat
 import sys
-import tempfile
 import time
 import urllib.error
 from urllib.parse import urlencode, urlsplit
 
 from activity_update import build_updates, print_preview
-from strava_api import SyncError, StopBatchError, check_config, put_activity, read_strava, usage_tracker
+from peaks import SPORT_RULES, format_peak_line, match_peaks
+from strava_api import SyncError, StopBatchError, activity_id_str, check_config, put_activity, read_strava, usage_tracker
 from weather_template import has_weather, load_template
-from project_config import load_config, read_json
-from title_sync import activity_id_str, record_title_pending
-
-
-def peak_helpers():
-    """Lazily import peak matching; returns None trio if unavailable."""
-    try:
-        from peaks import SPORT_RULES, format_peak_line, match_peaks, update_peak_line
-    except ImportError:
-        return None
-    return SPORT_RULES, format_peak_line, match_peaks, update_peak_line
+from project_config import atomic_write_json, load_config, private_open as _private_open, read_json
+from title_sync import record_title_pending
 
 
 ROOT = Path(__file__).resolve().parent
@@ -109,13 +99,8 @@ def require_budget(usage):
 
 
 def private_open(path, flags):
-    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-        os.close(fd)
-        raise SyncError("处理记录和锁必须为当前用户拥有的普通文件，不能使用链接")
-    os.fchmod(fd, 0o600)
-    return fd
+    return _private_open(path, flags, error_cls=SyncError,
+                         error_message="处理记录和锁必须为当前用户拥有的普通文件，不能使用链接")
 
 
 def load_state(path):
@@ -155,16 +140,7 @@ def load_state(path):
 
 
 def save_state(path, state):
-    fd, temporary = tempfile.mkstemp(prefix=".strava_weather_state.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            output.write(json.dumps(state, indent=2))
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_write_json(path, state, prefix=".strava_weather_state.", ensure_ascii=True)
 
 
 def numeric(value):
@@ -429,12 +405,13 @@ def track_weather_annotation(activity, samples, template=None):
 
 
 def update_activity(args, activity, emoji="", description="", peak_line="", reorder_only=False,
-                    map_style="", commute_fix=False, visibility_fix=False):
-    updates = build_updates(
-        activity, template=args.weather_template, title_config=args.title_config,
-        emoji=emoji, description=description, peak_line=peak_line,
-        reorder_enabled=args.reorder_summitbag, reorder_only=reorder_only, map_style=map_style,
-        commute_fix=commute_fix, visibility_fix=visibility_fix)
+                    map_style="", commute_fix=False, visibility_fix=False, *, updates=None):
+    if updates is None:
+        updates = build_updates(
+            activity, template=args.weather_template, title_config=args.title_config,
+            emoji=emoji, description=description, peak_line=peak_line,
+            reorder_enabled=args.reorder_summitbag, reorder_only=reorder_only, map_style=map_style,
+            commute_fix=commute_fix, visibility_fix=visibility_fix)
     if not updates:
         print("⏭️ 没有需要提交的变化，不更新")
         return "existing" if reorder_only else "updated"
@@ -496,10 +473,6 @@ def track_samples(streams):
 
 def compute_peak_line(activity_id, activity, get_points=None):
     """Match peaks against the offline DB. Returns the peak line or ""."""
-    helpers = peak_helpers()
-    if helpers is None:
-        return ""
-    SPORT_RULES, format_peak_line, match_peaks, _ = helpers
     sport_type = str(activity.get("sport_type", ""))
     if sport_type not in SPORT_RULES:
         return ""
@@ -622,13 +595,19 @@ def process_activity(args, activity_id, activities, force=False):
                       and (activity.get("commute") or commute_fix)
                       and activity.get("visibility") != "only_me")
     map_style = map_style_for(args, activity)
+
+    def build(emoji="", description="", reorder_only=False):
+        return build_updates(
+            activity, template=args.weather_template, title_config=args.title_config,
+            emoji=emoji, description=description, peak_line=peak_line,
+            reorder_enabled=args.reorder_summitbag, reorder_only=reorder_only,
+            map_style=map_style, commute_fix=commute_fix, visibility_fix=visibility_fix)
+
     if not needs_weather:
         # 天气已由 gearaut 或我方写好（我方是兜底）：天气步跳过，
         # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing。
         # 覆盖范围内的活动不走这里，走下方 else 分支重算替换。
-        status = update_activity(args, activity, peak_line=peak_line, reorder_only=True,
-                                 map_style=map_style, commute_fix=commute_fix,
-                                 visibility_fix=visibility_fix)
+        status = update_activity(args, activity, reorder_only=True, updates=build(reorder_only=True))
         if status == "existing":
             print(f"⏭️ 活动 {activity_id} 天气已处理，无其它待改项")
             record_title_pending(activity, args.dry_run, root=ROOT)
@@ -642,19 +621,11 @@ def process_activity(args, activity_id, activities, force=False):
             # 天气失败不连带山峰/通勤/可见性：先把这些改动写出去（地图样式
             # 随这次写出，单独只有地图样式时不值得多发一次 PUT），
             # 再抛错让活动留 pending，天气下轮重试时补上。
-            ancillary = build_updates(
-                activity, template=args.weather_template, title_config=args.title_config,
-                peak_line=peak_line, reorder_enabled=args.reorder_summitbag,
-                reorder_only=True, map_style=map_style, commute_fix=commute_fix,
-                visibility_fix=visibility_fix)
+            ancillary = build(reorder_only=True)
             if set(ancillary) - {"selected_polyline_style"}:
-                update_activity(args, activity, peak_line=peak_line, reorder_only=True,
-                                map_style=map_style, commute_fix=commute_fix,
-                                visibility_fix=visibility_fix)
+                update_activity(args, activity, reorder_only=True, updates=ancillary)
             raise
-        status = update_activity(args, activity, emoji, description, peak_line=peak_line,
-                                 map_style=map_style, commute_fix=commute_fix,
-                                 visibility_fix=visibility_fix)
+        status = update_activity(args, activity, updates=build(emoji, description))
     # 标题已定稿：36 小时内新活动记入标题同步缓存（旧活动补扫不记）。
     record_title_pending(activity, args.dry_run, root=ROOT)
     return status

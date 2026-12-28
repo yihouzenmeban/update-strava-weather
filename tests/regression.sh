@@ -24,7 +24,7 @@ test_auth_does_not_require_activity_id() {
   local rc
 
   mkdir -p "$work_dir"
-  cp "$ROOT_DIR/update_strava_weather.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" "$work_dir/"
+  cp "$ROOT_DIR/update_strava_weather.sh" "$ROOT_DIR/strava_api.py" "$ROOT_DIR/strava_oauth.py" "$ROOT_DIR/api_usage.py" "$work_dir/"
   prepare_config "$work_dir"
 
   set +e
@@ -37,82 +37,11 @@ test_auth_does_not_require_activity_id() {
   echo "PASS: auth does not require ACTIVITY_ID"
 }
 
-test_reorder_preserves_trailing_text() {
-  local work_dir="$TMP_DIR/reorder"
-  local output
-  local occurrences
-
-  mkdir -p "$work_dir"
-  cp "$ROOT_DIR/reorder_summitbag.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" \
-    "$ROOT_DIR/strava_api.py" "$ROOT_DIR/update_strava_weather.sh" "$work_dir/"
-  if [[ -f "$ROOT_DIR/weather_template.py" ]]; then
-    cp "$ROOT_DIR/weather_template.py" "$work_dir/"
-  fi
-  prepare_config "$work_dir"
-  cat > "$work_dir/.strava_tokens.json" <<'EOF'
-{"access_token":"test-access-token","refresh_token":"test-refresh-token","expires_at":4102444800}
-EOF
-  mkdir -p "$work_dir/bin"
-  cat > "$work_dir/bin/curl" <<'PY'
-#!/usr/bin/env python3
-import json
-import os
-import sys
-
-args = sys.argv[1:]
-assert sys.stdin.read().strip() == "Authorization: Bearer test-access-token"
-url = next(arg for arg in args if arg.startswith("https://"))
-if "/athlete/activities" in url:
-    payload = [{"id": 1, "sport_type": "TrailRun"}]
-elif "/activities/1" in url:
-    weather = "温度: 10°C - 12°C\n湿度: 60% - 70%\nPowered By www.gearaut.com\n"
-    if os.environ.get("REORDER_CUSTOM"):
-        weather = "我的天气 🌙\n气温 -2.0～5.0°C\n"
-    payload = {"id": 1, "name": "测试活动", "description": (
-        "原备注\n" + weather + "活动后的重要备注\nhttps://summitbag.com/example")}
-else:
-    raise AssertionError(f"unexpected URL: {url}")
-assert args[args.index("-w") + 1] == r"\n%{http_code}"
-print(json.dumps(payload))
-print("200", end="")
-PY
-  chmod +x "$work_dir/bin/curl"
-
-  output=$(cd "$work_dir" && PATH="$work_dir/bin:$PATH" ./reorder_summitbag.sh)
-  occurrences=$(grep -o "活动后的重要备注" <<< "$output" | wc -l | tr -d ' ')
-
-  [[ "$occurrences" == "2" ]] || fail "reorder deleted unrelated text after the weather block"
-  echo "PASS: reorder preserves trailing text"
-
-  cat > "$work_dir/custom.txt" <<'EOF'
-我的天气 {emoji}
-气温 {t_min:.1f}～{t_max:.1f}°C
-EOF
-  python3 - "$work_dir/config.local.json" <<'PY'
-import json, sys
-from pathlib import Path
-path = Path(sys.argv[1])
-config = json.loads(path.read_text())
-config["weather"] = {"template_file": "custom.txt"}
-path.write_text(json.dumps(config))
-PY
-  output=$(cd "$work_dir" && PATH="$work_dir/bin:$PATH" REORDER_CUSTOM=1 ./reorder_summitbag.sh)
-  [[ "$output" == *"共 1 条活动需要调整"* ]] || fail "reorder did not recognize custom weather"
-  occurrences=$(grep -o "活动后的重要备注" <<< "$output" | wc -l | tr -d ' ')
-  [[ "$occurrences" == "2" ]] || fail "custom reorder deleted trailing notes"
-  [[ "$output" == *$'https://summitbag.com/example\n    | 我的天气 🌙'* ]] || fail "summitbag was not moved before custom weather"
-  echo "PASS: reorder recognizes custom templates and preserves trailing text"
-
-  output=$(cd "$work_dir" && PATH="$work_dir/bin:$PATH" REORDER_SUMMITBAG=0 YES=1 ./reorder_summitbag.sh)
-  [[ "$output" == *"山峰排序已关闭"* && "$output" != *"拉取活动列表"* ]] || fail "disabled reorder still queried activities"
-  echo "PASS: standalone reorder can be disabled before API requests"
-}
-
 test_read_commands() {
   local work_dir="$TMP_DIR/read"
   mkdir -p "$work_dir/bin"
-  cp "$ROOT_DIR/update_strava_weather.sh" "$ROOT_DIR/strava_common.sh" "$ROOT_DIR/api_usage.py" \
-    "$ROOT_DIR/strava_api.py" "$work_dir/"
+  cp "$ROOT_DIR/update_strava_weather.sh" "$ROOT_DIR/api_usage.py" \
+    "$ROOT_DIR/strava_api.py" "$ROOT_DIR/strava_oauth.py" "$work_dir/"
   prepare_config "$work_dir"
   cat > "$work_dir/.strava_tokens.json" <<'EOF'
 {"access_token":"test-access-token","refresh_token":"test-refresh-token","expires_at":4102444800}
@@ -264,7 +193,6 @@ PY
 
 case "${1:-all}" in
   auth) test_auth_does_not_require_activity_id ;;
-  reorder) test_reorder_preserves_trailing_text ;;
   read) test_read_commands ;;
   security) python3 "$ROOT_DIR/tests/security.py" ;;
   config) python3 "$ROOT_DIR/tests/config.py" ;;
@@ -279,7 +207,6 @@ case "${1:-all}" in
   all)
     python3 "$ROOT_DIR/tests/config.py"
     test_auth_does_not_require_activity_id
-    test_reorder_preserves_trailing_text
     test_read_commands
     python3 "$ROOT_DIR/tests/templates.py"
     python3 "$ROOT_DIR/tests/activity_update.py"

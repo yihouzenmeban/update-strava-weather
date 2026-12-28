@@ -16,7 +16,7 @@ Strava 新活动产生时，官方 webhook 把事件推送到你的公网回调�
   - `GET /health`：存活探针
 - `systemd/` — 两个 unit 模板，路径、域名与监听端点由共享配置生成
 - `ensure.sh` — 幂等安装/恢复脚本；写入 systemd unit、启用服务并检查健康端点
-- 配置统一使用根目录 `config.default.json` 和 `config.local.json`，加载与旧配置迁移见 [配置说明](../README.md#配置)
+- 配置统一使用根目录 `config.default.json` 和 `config.local.json`，详见 [配置说明](../README.md#配置)
 
 ## 部署
 

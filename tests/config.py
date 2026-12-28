@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared defaults, private overrides and legacy migration; no network access."""
+"""Shared defaults and private overrides; no network access."""
 
 import json
 import os
@@ -22,10 +22,9 @@ class ConfigTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
         shutil.copy2(ROOT / "config.default.json", self.root)
-        from project_config import ensure_verify_token, load_config, migrate_legacy
+        from project_config import ensure_verify_token, load_config
         self.load = lambda **kwargs: load_config(self.root, environ=kwargs.get("environ", {}))
         self.ensure_token = lambda: ensure_verify_token(self.root)
-        self.migrate = lambda: migrate_legacy(self.root)
         self.local = self.root / "config.local.json"
 
     def write(self, data):
@@ -250,7 +249,7 @@ class ConfigTests(unittest.TestCase):
             self.load()
 
     def test_backfill_driver_uses_configured_round_limit_and_retry_delay(self):
-        for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):
+        for name in ("backfill_all.sh", "project_config.py"):
             shutil.copy2(ROOT / name, self.root)
         self.write({"backfill": {"max_rounds": 2, "rate_retry_seconds": 5}})
         entry = self.root / "update_strava_weather.sh"
@@ -268,7 +267,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((self.root / "sleeps").read_text().splitlines(), ["5", "5"])
 
     def test_backfill_driver_waits_on_budget_pause_even_with_empty_queue(self):
-        for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):
+        for name in ("backfill_all.sh", "project_config.py"):
             shutil.copy2(ROOT / name, self.root)
         self.write({"backfill": {"max_rounds": 2, "rate_retry_seconds": 7, "fast_failure_limit": 1}})
         (self.root / ".strava_weather_state.json").write_text('{"pending": {}}')
@@ -288,7 +287,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((self.root / "sleeps").read_text().splitlines(), ["7"])
 
     def test_backfill_waits_for_weather_reset_before_rescanning(self):
-        for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):
+        for name in ("backfill_all.sh", "project_config.py"):
             shutil.copy2(ROOT / name, self.root)
         self.write({"backfill": {"max_rounds": 1, "rate_retry_seconds": 7}})
         entry = self.root / "update_strava_weather.sh"
@@ -303,7 +302,7 @@ class ConfigTests(unittest.TestCase):
         self.assertIn(int((self.root / "sleeps").read_text()), range(1790, 1801))
 
     def test_backfill_retries_only_the_round_that_hit_the_lock(self):
-        for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):
+        for name in ("backfill_all.sh", "project_config.py"):
             shutil.copy2(ROOT / name, self.root)
         self.write({"backfill": {"max_rounds": 3, "lock_retry_seconds": 12}})
         (self.root / ".strava_weather_state.json").write_text('{"pending": {}}')
@@ -319,38 +318,6 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((self.root / "sleeps").read_text().splitlines(), ["12"])
         self.assertEqual((self.root / "calls").read_text().splitlines(), ["called", "called"])
         self.assertIn("补扫完成", (self.root / "backfill-all.log").read_text())
-
-    def test_legacy_migration_preserves_credentials_hooks_and_existing_overrides(self):
-        (self.root / "strava_config.sh").write_text(
-            'CLIENT_ID="legacy-client"\nCLIENT_SECRET="synthetic-secret"\nREORDER_SUMMITBAG=0\n'
-            'WEATHER_TEMPLATE_FILE="weather.custom.txt"\n')
-        (self.root / "weather.custom.txt").write_text("天气 {t_min:.1f}°C")
-        hook = self.root / "webhook"
-        hook.mkdir()
-        (hook / "config.sh").write_text('NGROK_DOMAIN="example.invalid"\n')
-        legacy = {"verify_token": "legacy-token", "sync_delay_seconds": 120,
-                  "hooks": [{"name": "test", "command": ["/path/to/script"]}]}
-        (hook / "receiver_config.json").write_text(json.dumps(legacy))
-        self.write({"webhook": {"sync_delay_seconds": 0}})
-        self.migrate()
-        config = self.load()
-        self.assertEqual(config["strava"]["client_secret"], "synthetic-secret")
-        self.assertEqual(config["webhook"]["verify_token"], "legacy-token")
-        self.assertEqual(config["webhook"]["sync_delay_seconds"], 0)
-        self.assertEqual(config["webhook"]["hooks"], legacy["hooks"])
-        self.assertEqual(config["ngrok"]["domain"], "example.invalid")
-        self.assertFalse(config["weather"]["reorder_summitbag"])
-        self.assertEqual(config["weather"]["template"], "天气 {t_min:.1f}°C")
-        self.assertEqual(config["weather"]["template_file"], "")
-        self.assertTrue((self.root / "strava_config.sh").exists())
-        before = self.local.read_text()
-        self.migrate()
-        self.assertEqual(self.local.read_text(), before)
-
-    def test_migration_can_resolve_the_old_bundled_template(self):
-        (self.root / "strava_config.sh").write_text('WEATHER_TEMPLATE_FILE="templates/weather.default.txt"\n')
-        self.migrate()
-        self.assertIn("Not Powered By www.gearaut.com 🍚", self.load()["weather"]["template"])
 
 
 if __name__ == "__main__":

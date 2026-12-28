@@ -11,7 +11,6 @@ import secrets
 import shlex
 import stat
 from string import Formatter
-import subprocess
 import sys
 import tempfile
 
@@ -27,37 +26,57 @@ ENVIRONMENT = {
 SHELL_FIELDS = {
     **ENVIRONMENT,
     "STRAVA_API_BASE_URL": ("strava", "api_base_url"),
-    "OAUTH_TIMEOUT_SECONDS": ("strava", "oauth_timeout_seconds"),
-    "STRAVA_LIST_COUNT": ("strava", "list_count"),
-    "TOKEN_REFRESH_MARGIN_SECONDS": ("strava", "token_refresh_margin_seconds"),
     "HTTP_CONNECT_TIMEOUT_SECONDS": ("http", "connect_timeout_seconds"),
-    "HTTP_REQUEST_TIMEOUT_SECONDS": ("http", "request_timeout_seconds"),
     "WEBHOOK_LISTEN_HOST": ("webhook", "listen_host"),
     "WEBHOOK_LISTEN_PORT": ("webhook", "listen_port"),
-    "NGROK_EXECUTABLE": ("ngrok", "executable"),
-    "NGROK_CONFIG_FILE": ("ngrok", "config_file"),
     **{"BACKFILL_" + key.upper(): ("backfill", key) for key in (
         "max_rounds", "lock_retry_seconds", "rate_retry_seconds", "fast_failure_seconds",
         "fast_failure_limit", "midnight_grace_seconds")},
 }
 
 
+def private_open(path, flags=os.O_RDONLY, *, error_cls=ValueError,
+                 error_message="文件必须为当前用户拥有的普通文件，不能使用链接"):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        os.close(fd)
+        raise error_cls(error_message)
+    os.fchmod(fd, 0o600)
+    return fd
+
+
+def atomic_write_json(path, data, *, prefix=None, ensure_ascii=False, indent=2, trailing_newline=False):
+    path = Path(path)
+    fd, temporary = tempfile.mkstemp(prefix=prefix or f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            json.dump(data, output, ensure_ascii=ensure_ascii, indent=indent)
+            if trailing_newline:
+                output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def read_json(path, private=False):
     try:
         if private:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = private_open(path, os.O_RDONLY, error_cls=ValueError,
+                              error_message="自定义配置必须为当前用户拥有的普通文件，不能使用链接")
             with os.fdopen(fd, encoding="utf-8") as source:
-                info = os.fstat(source.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                    raise ValueError("自定义配置必须为当前用户拥有的普通文件，不能使用链接")
-                os.fchmod(source.fileno(), 0o600)
                 return json.load(source)
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         if private:
             return {}
         raise ValueError(f"缺少默认配置：{path.name}") from None
-    except (OSError, UnicodeError, json.JSONDecodeError):
+    except ValueError:
+        raise ValueError(f"无法读取 {path.name}：须为普通文件、不能使用链接，且内容须为有效 UTF-8 JSON") from None
+    except (OSError, UnicodeError):
         raise ValueError(f"无法读取 {path.name}：须为普通文件、不能使用链接，且内容须为有效 UTF-8 JSON") from None
 
 
@@ -100,14 +119,11 @@ def validate(config):
     title_template_parts(config["title"]["template"])
     limits = {("sync", "page_size"): (1, 200), ("webhook", "sync_delay_seconds"): (0, None),
               ("webhook", "listen_port"): (1, 65535), ("sync", "lookback_days"): (1, None)}
-    for section in ("http", "backfill", "reorder", "rate_limit"):
+    for section in ("http", "backfill", "rate_limit"):
         limits.update({(section, key): (1, None) for key in config[section]})
     limits[("strava", "oauth_timeout_seconds")] = (1, None)
     limits[("strava", "list_count")] = (1, 200)
     limits[("strava", "token_refresh_margin_seconds")] = (0, None)
-    limits[("reorder", "page_size")] = (1, 200)
-    limits[("reorder", "request_interval_milliseconds")] = (0, None)
-    limits[("reorder", "write_interval_milliseconds")] = (0, None)
     for (section, key), (minimum, maximum) in limits.items():
         value = config[section][key]
         if type(value) is not int or value < minimum or maximum is not None and value > maximum:
@@ -174,17 +190,7 @@ def load_config(root=None, environ=None):
 
 
 def write_local(root, data):
-    fd, temporary = tempfile.mkstemp(prefix=".config.local.", dir=root)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(data, output, ensure_ascii=False, indent=2)
-            output.write("\n")
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, root / "config.local.json")
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_write_json(Path(root) / "config.local.json", data, prefix=".config.local.", trailing_newline=True)
 
 
 def edit_local(root, update):
@@ -217,63 +223,6 @@ def ensure_verify_token(root=None):
     return edit_local(root, update)["webhook"]["verify_token"]
 
 
-def legacy_shell(path, names):
-    if not path.exists():
-        return {}
-    # Legacy files were shell scripts; capture only known settings, never source output.
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-        raise ValueError("旧配置必须为当前用户拥有的普通文件，不能使用链接")
-    path.chmod(0o600)
-    script = 'set +x; set -a; source "$1" >/dev/null 2>&1 || exit 1; exec python3 -c "$2"'
-    extract = "import json,os; print(json.dumps({k:os.environ[k] for k in " + repr(names) + " if k in os.environ}))"
-    result = subprocess.run(["/bin/bash", "-c", script, "legacy-config", str(path), extract],
-                            cwd=path.parent, env={"PATH": os.environ.get("PATH", os.defpath)},
-                            text=True, capture_output=True, timeout=10)
-    if result.returncode:
-        raise ValueError(f"无法迁移旧配置：{path.name}")
-    return json.loads(result.stdout)
-
-
-def migrate_legacy(root=None):
-    root = Path(root) if root is not None else ROOT
-    legacy = {}
-    values = legacy_shell(root / "strava_config.sh", ("CLIENT_ID", "CLIENT_SECRET", "WEATHER_TEMPLATE_FILE", "REORDER_SUMMITBAG"))
-    values.update(legacy_shell(root / "webhook/config.sh", ("NGROK_DOMAIN",)))
-    for name, value in values.items():
-        section, key = ENVIRONMENT[name]
-        if name == "REORDER_SUMMITBAG":
-            if value not in ("0", "1"):
-                raise ValueError("旧配置 REORDER_SUMMITBAG 必须为 0 或 1")
-            value = value == "1"
-        legacy.setdefault(section, {})[key] = value
-    weather = legacy.get("weather", {})
-    if weather.get("template_file"):
-        path = Path(weather["template_file"])
-        try:
-            if str(path) == "templates/weather.default.txt" and not (root / path).exists():
-                weather["template"] = read_json(root / "config.default.json")["weather"]["template"]
-            else:
-                weather["template"] = (path if path.is_absolute() else root / path).read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            raise ValueError("无法迁移旧天气模板，请检查文件路径和 UTF-8 编码") from None
-        weather["template_file"] = ""
-    hook_path = root / "webhook/receiver_config.json"
-    if os.path.lexists(hook_path):
-        legacy["webhook"] = read_json(hook_path, private=True)
-
-    def update(data):
-        # Existing custom values win; repeated migrations are idempotent.
-        merged = copy.deepcopy(legacy)
-        for section, settings in data.items():
-            if not isinstance(settings, dict):
-                raise ValueError(f"配置 {section} 必须为 JSON 对象")
-            merged.setdefault(section, {}).update(settings)
-        return merged
-
-    edit_local(root, update)
-
-
 def render_units(root, destination, environ=None):
     root, destination = Path(root), Path(destination)
     config = load_config(root, environ=environ)
@@ -300,14 +249,11 @@ def render_units(root, destination, environ=None):
 
 def main():
     parser = argparse.ArgumentParser(description="共享配置：默认值 + config.local.json 覆盖")
-    parser.add_argument("command", choices=("shell", "migrate", "check", "render-units"))
+    parser.add_argument("command", choices=("shell", "check", "render-units"))
     parser.add_argument("destination", nargs="?")
     args = parser.parse_args()
     try:
-        if args.command == "migrate":
-            migrate_legacy()
-            print("配置迁移完成；原文件已保留，自定义配置不会提交仓库。")
-        elif args.command == "render-units":
+        if args.command == "render-units":
             if not args.destination:
                 parser.error("render-units 需要指定输出目录")
             render_units(ROOT, args.destination)
@@ -320,8 +266,8 @@ def main():
                     print(f"export {name}={shlex.quote(value)}")
             else:
                 print("配置校验通过。")
-    except (ValueError, OSError, subprocess.SubprocessError):
-        # Never include source text or subprocess output containing credentials.
+    except (ValueError, OSError):
+        # Never include source text containing credentials.
         error = sys.exc_info()[1]
         print(f"❌ {error}" if isinstance(error, ValueError) else "❌ 配置操作失败，请检查文件权限", file=sys.stderr)
         return 1

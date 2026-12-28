@@ -30,6 +30,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 USAGE_FILE = ROOT / ".strava_api_usage.json"
 WINDOW_SECONDS = 900
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from project_config import load_config, private_open
 
 
 class _RecentWrite:
@@ -50,8 +53,6 @@ class UsageTracker:
         self._now = now_fn
 
     def _load_config(self):
-        sys.path.insert(0, str(ROOT))
-        from project_config import load_config
         return load_config(ROOT)["rate_limit"]
 
     def _now_ts(self):
@@ -84,14 +85,11 @@ class UsageTracker:
     def _load(self, now):
         today = self._utc_date(now)
         try:
-            fd = os.open(str(self.path) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            fd = private_open(str(self.path) + ".lock", os.O_RDWR | os.O_CREAT,
+                              error_cls=OSError, error_message="unsafe usage lock")
         except OSError:
             return self._empty(today), None
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-                raise OSError("unsafe usage lock")
-            os.fchmod(fd, 0o600)
             # Lock a stable inode: replacing the JSON must not replace the lock.
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:

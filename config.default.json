@@ -66,13 +66,5 @@
     "fast_failure_seconds": 300,
     "fast_failure_limit": 3,
     "midnight_grace_seconds": 900
-  },
-  "reorder": {
-    "page_size": 200,
-    "rate_limit_floor": 5,
-    "rate_retry_seconds": 60,
-    "error_retry_seconds": 10,
-    "request_interval_milliseconds": 300,
-    "write_interval_milliseconds": 500
   }
 }
