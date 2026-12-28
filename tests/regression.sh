@@ -28,7 +28,7 @@ test_auth_does_not_require_activity_id() {
   prepare_config "$work_dir"
 
   set +e
-  output=$(cd "$work_dir" && env -u ACTIVITY_ID ./update_strava_weather.sh auth 2>&1)
+  output=$(cd "$work_dir" && env -u ACTIVITY_ID ./update_strava_weather.sh auth </dev/null 2>&1)
   rc=$?
   set -e
 
@@ -68,6 +68,7 @@ if url.endswith("/oauth/token"):
     print(json.dumps({"access_token": "refreshed-access-token",
                       "refresh_token": "refreshed-refresh-token",
                       "expires_at": 4102444800}))
+    print("200", end="")
     sys.exit(0)
 
 assert method == "GET", "read command must use GET"

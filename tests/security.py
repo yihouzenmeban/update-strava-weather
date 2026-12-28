@@ -43,8 +43,21 @@ if url.endswith("/oauth/token"):
         assert form["client_secret"] == ["dummy-client-secret"]
         assert form["grant_type"][0] in ("refresh_token", "authorization_code")
     record()
-    print(json.dumps({"access_token": "dummy-new-access-token",
-                      "refresh_token": "dummy-new-refresh-token", "expires_at": 4102444800}))
+    payload = {"access_token": "dummy-new-access-token",
+               "refresh_token": "dummy-new-refresh-token", "expires_at": 4102444800}
+    mode = os.environ.get("MOCK_OAUTH", "")
+    if mode == "missing-expiry":
+        del payload["expires_at"]
+    elif mode == "invalid-refresh":
+        payload["refresh_token"] = ""
+    elif mode == "invalid-access":
+        payload["access_token"] += "\n"
+    elif mode == "expired":
+        payload["expires_at"] = 0
+    status = mode if mode.isdigit() else "200"
+    print(json.dumps(payload if status == "200" else {"message": "failed"}))
+    assert args[args.index("-w") + 1] == r"\n%{http_code}"
+    print(status, end="")
     sys.exit(0)
 runtime = Path(os.environ["TMPDIR"]).resolve()
 if data:
@@ -59,9 +72,6 @@ if "--data-binary" in args:
 activity = {"id": 123, "name": "晨跑", "description": "原备注", "sport_type": "Run"}
 if os.environ.get("MOCK_WEATHER") == "1":
     activity["description"] += "\n温度: 10°C - 12°C\nPowered By www.gearaut.com"
-if os.environ.get("MOCK_REORDER") == "1":
-    activity.update(sport_type="TrailRun", description=(
-        "原备注\n温度: 10°C - 12°C\nPowered By www.gearaut.com\nhttps://summitbag.com/example"))
 payload = [activity] if "/athlete/activities?" in url else activity
 if "-o" in args:
     output = Path(args[args.index("-o") + 1])
@@ -119,7 +129,7 @@ class ScriptSecurityTests(unittest.TestCase):
     def run_script(self, script, *args, trace=False, input_text="", **environment):
         command = ["bash", "-x", script] if trace else ["bash", script]
         return subprocess.run(command + list(args), cwd=self.directory,
-                              env=dict(self.environment, MOCK_REORDER="0", **environment),
+                              env=dict(self.environment, **environment),
                               input=input_text, text=True, capture_output=True, timeout=15)
 
     def requests(self):
@@ -195,6 +205,35 @@ class ScriptSecurityTests(unittest.TestCase):
         self.assertEqual(list(self.runtime.iterdir()), [])
         for value in (SECRET, ACCESS, REFRESH, "dummy-new-access-token", "dummy-new-refresh-token"):
             self.assertNotIn(value, result.stdout + result.stderr + json.dumps(self.requests()))
+
+    def test_invalid_oauth_response_preserves_cache(self):
+        for command in ("auth", "list"):
+            for mode in ("missing-expiry", "invalid-refresh", "invalid-access", "expired"):
+                with self.subTest(command=command, mode=mode):
+                    self.token_file.write_text(json.dumps({
+                        "access_token": ACCESS, "refresh_token": REFRESH,
+                        "expires_at": 0 if command == "list" else 4102444800,
+                    }))
+                    before = self.token_file.read_bytes()
+                    result = self.run_script("update_strava_weather.sh", command, input_text="dummy-code\n",
+                                             MOCK_OAUTH=mode, STRAVA_NONINTERACTIVE="1")
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("OAuth", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertNotIn("✅", result.stdout + result.stderr)
+                    self.assertEqual(self.token_file.read_bytes(), before)
+
+    def test_refresh_distinguishes_expired_grant_from_service_error(self):
+        self.token_file.write_text(json.dumps({"refresh_token": REFRESH, "expires_at": 0}))
+        for status, message in (("400", "完成授权"), ("503", "稍后重试"), ("429", "稍后重试")):
+            with self.subTest(status=status):
+                result = self.run_script("update_strava_weather.sh", "list", STRAVA_NONINTERACTIVE="1",
+                                         MOCK_OAUTH=status)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+                if status != "400":
+                    self.assertNotIn("login", result.stderr)
 
     def test_curl_arguments_and_shell_trace_do_not_expose_credentials(self):
         for args in (("auth",), ("get",)):
@@ -276,11 +315,18 @@ class ScriptSecurityTests(unittest.TestCase):
         target.chmod(0o644)
         before = target.read_bytes()
         self.token_file.symlink_to(target)
-        result = self.run_script("update_strava_weather.sh", "list")
-        self.assertNotEqual(result.returncode, 0)
+        (self.directory / "strava_oauth.py").write_text(
+            'from pathlib import Path\ndef authorize(*args, **kwargs):\n'
+            '    Path("browser-started").touch()\n    return "dummy-code"\n')
+        for command in ("list", "login", "auth"):
+            with self.subTest(command=command):
+                result = self.run_script("update_strava_weather.sh", command, input_text="dummy-code\n")
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("换取成功", result.stdout)
+                self.assertFalse((self.directory / "browser-started").exists())
+                self.assertEqual(self.requests(), [])
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
-        self.assertEqual(self.requests(), [])
 
 
 class OAuthSecurityTests(unittest.TestCase):

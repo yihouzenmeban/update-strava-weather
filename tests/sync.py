@@ -33,12 +33,21 @@ import json, stat, sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 args = sys.argv[1:]
-assert sys.stdin.read().strip() == "Authorization: Bearer test-access-token"
+data = sys.stdin.read().strip()
 url = next(arg for arg in args if arg.startswith("https://"))
 assert url.startswith(("https://www.strava.com/api/v3/", "https://api-v3.strava.com/"))
 method = args[args.index("-X") + 1] if "-X" in args else "GET"
 scenario = json.loads(Path("scenario.json").read_text())
 log = Path("requests.jsonl")
+if url.endswith("/oauth/token"):
+    assert parse_qs(data)["grant_type"] == ["refresh_token"]
+    with log.open("a") as output:
+        output.write(json.dumps({"kind": "refresh"}) + "\n")
+    if scenario["refresh_failure"] == "network":
+        sys.exit(7)
+    print("invalid json\n200", end="")
+    sys.exit()
+assert data == "Authorization: Bearer test-access-token"
 entry = {"kind": "strava", "method": method, "url": url}
 status = "200"
 parsed = urlsplit(url)
@@ -74,6 +83,11 @@ elif "/streams?" in url:
 else:
     payload = details[activity_id]
     status = str(scenario.get("get_status_by_id", {}).get(activity_id, 200))
+if scenario.get("expire_after") == ("list" if "/athlete/activities?" in url else "detail"):
+    cache = Path(".strava_tokens.json")
+    tokens = json.loads(cache.read_text())
+    tokens["expires_at"] = 0
+    cache.write_text(json.dumps(tokens))
 assert args[args.index("-w") + 1] == r"\n%{http_code}"
 print(json.dumps(payload))
 with log.open("a") as output:
@@ -1132,6 +1146,25 @@ class SyncTests(SyncFixture):
         self.assertEqual(set(state["pending"]), {"123", "124", "125"})
         self.assertEqual(state["activities"], {})
         self.assertEqual(len(self.requests()), 2)
+
+    def test_failed_refresh_stops_batch_and_preserves_forced_queue(self):
+        self.batch(123, 124, 125)
+        cache = self.directory / ".strava_tokens.json"
+        original = cache.read_bytes()
+        for after, failure, options in (("list", "network", ()), ("detail", "invalid-json", ()),
+                                        ("detail", "network", ("--no-reorder-summitbag",))):
+            with self.subTest(after=after, options=options):
+                cache.write_bytes(original)
+                self.clear_requests()
+                self.scenario.update(expire_after=after, refresh_failure=failure)
+                result = self.sync("--all", "--force", *options)
+                self.assertEqual(result.returncode, 1)
+                kinds = [entry["kind"] for entry in self.requests()]
+                self.assertEqual(kinds, ["strava"] * (1 if after == "list" else 2) + ["refresh"])
+                self.assertIn("稍后重试", result.stderr)
+                state = json.loads(self.state.read_text())
+                self.assertEqual(state["pending"], {"123": True, "124": True, "125": True})
+                self.assertEqual(state["activities"], {})
 
     def test_forced_failure_retries_with_force_on_next_normal_run(self):
         self.batch(123)

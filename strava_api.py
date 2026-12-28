@@ -27,6 +27,10 @@ class StopBatchError(SyncError):
     pass
 
 
+class TokenError(StopBatchError):
+    """A credential failure affects every request, including optional streams."""
+
+
 def check_config(config):
     for field in ("client_id", "client_secret"):
         value = config["strava"][field]
@@ -64,29 +68,47 @@ def oauth_token_request(config, grant_type, value):
     result = subprocess.run(
         ["curl", "-q", "-sS", "--connect-timeout", str(http["connect_timeout_seconds"]),
          "--max-time", str(http["request_timeout_seconds"]), "-X", "POST",
-         f"{base}/oauth/token", "--data-binary", "@-"],
+         f"{base}/oauth/token", "--data-binary", "@-", "-w", r"\n%{http_code}"],
         input=form, capture_output=True)
     if result.returncode:
-        raise SyncError("Strava OAuth 网络请求失败")
+        raise TokenError("Strava OAuth 网络请求失败，请稍后重试")
+    if not re.fullmatch(rb"\n[0-9]{3}", result.stdout[-4:]):
+        raise TokenError("Strava OAuth 未返回有效的 HTTP 状态码，请稍后重试")
+    status = result.stdout[-3:].decode("ascii")
+    if status in ("400", "401", "403"):
+        return None
+    if not status.startswith("2"):
+        raise TokenError(f"Strava OAuth 服务异常（状态码 {status}），请稍后重试")
     try:
-        payload = json.loads(result.stdout.decode("utf-8"))
+        payload = json.loads(result.stdout[:-4].decode("utf-8"))
     except ValueError:
-        raise SyncError("Strava OAuth 返回了无效的 JSON 响应") from None
-    if not isinstance(payload, dict):
-        raise SyncError("Strava OAuth 返回格式无效")
+        raise TokenError("Strava OAuth 返回了无效的 JSON 响应，请稍后重试") from None
+    if not isinstance(payload, dict) or not isinstance(payload.get("athlete", {}), dict):
+        raise TokenError("Strava OAuth 返回格式无效，请稍后重试")
+    for key in ("access_token", "refresh_token"):
+        token = payload.get(key)
+        if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+            raise TokenError("Strava OAuth 返回的令牌无效，请稍后重试")
+    expires = payload.get("expires_at")
+    if type(expires) is not int or expires <= time.time():
+        raise TokenError("Strava OAuth 返回的过期时间无效，请稍后重试")
+    try:
+        time.localtime(expires)
+    except (OSError, OverflowError, ValueError):
+        raise TokenError("Strava OAuth 返回的过期时间无效，请稍后重试") from None
     return payload
 
 
 def exchange_auth_code(config, code):
     print("→ 用授权码换取令牌...")
     payload = oauth_token_request(config, "authorization_code", code)
-    if "access_token" not in payload:
+    if payload is None:
         raise SyncError("换取失败，请检查授权码及应用配置")
+    save_tokens(payload)
     print("✅ 换取成功")
     print("  athlete id:", payload.get("athlete", {}).get("id"))
     print("  scope     :", payload.get("scope", ""))
     print("  过期时间  :", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(payload["expires_at"])))
-    save_tokens(payload)
     print(f"→ 令牌已保存到 {ROOT / '.strava_tokens.json'}")
 
 
@@ -106,36 +128,32 @@ def access_token(config, interactive, *, report_to=None):
     path = ROOT / ".strava_tokens.json"
     tokens = read_json(path, private=True)
     if not isinstance(tokens, dict):
-        raise StopBatchError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
+        raise TokenError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
     expires = str(tokens.get("expires_at", 0))
     if not re.fullmatch(r"[0-9]+", expires):
-        raise StopBatchError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
+        raise TokenError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
     out = report_to or sys.stderr
     margin = config["strava"]["token_refresh_margin_seconds"]
     if not tokens.get("access_token") or not tokens.get("refresh_token") or time.time() >= int(expires) - margin:
-        refreshed = False
         refresh = tokens.get("refresh_token")
+        payload = None
         if refresh:
             print("→ 令牌已过期，刷新中...", file=out)
             payload = oauth_token_request(config, "refresh_token", refresh)
-            if "access_token" in payload:
-                save_tokens(payload, path)
-                print("✅ 已刷新", file=out)
-                tokens = read_json(path, private=True)
-                refreshed = True
-            else:
-                print("→ 刷新失败（refresh_token 可能已失效），转为重新授权", file=out)
-        if not refreshed:
-            if not interactive or os.environ.get("STRAVA_NONINTERACTIVE") == "1":
-                raise StopBatchError("请先运行 ./update_strava_weather.sh login 完成授权，再重试")
+        if payload is not None:
+            save_tokens(payload, path)
+            print("✅ 已刷新", file=out)
+        elif not interactive or os.environ.get("STRAVA_NONINTERACTIVE") == "1":
+            raise TokenError("请先运行 ./update_strava_weather.sh login 完成授权，再重试")
+        else:
             with redirect_stdout(out):
                 do_login(config)
-            tokens = read_json(path, private=True)
+        tokens = read_json(path, private=True)
     elif report_to is not None:
         print("→ 令牌仍有效，跳过刷新", file=report_to)
     token = tokens.get("access_token") if isinstance(tokens, dict) else None
     if not isinstance(token, str) or not token or "\n" in token or "\r" in token:
-        raise StopBatchError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
+        raise TokenError("令牌缓存无效，请运行 ./update_strava_weather.sh login 完成授权")
     return token
 
 
@@ -162,7 +180,10 @@ def check_api_status(code):
 
 def request(config, method, endpoint, *, body=None, allow_missing=False, interactive=False, report_status=False):
     check_config(config)
-    token = access_token(config, interactive, report_to=sys.stderr if interactive else None)
+    try:
+        token = access_token(config, interactive, report_to=sys.stderr if interactive else None)
+    except (OSError, ValueError) as error:
+        raise TokenError(f"无法获取 Strava 令牌，请检查本地配置和文件权限：{error}") from None
     http = config["http"]
     base = config["strava"]["api_base_url"].rstrip("/")
     workdir = tempfile.TemporaryDirectory(prefix="strava-request-") if body is not None else nullcontext()
@@ -248,15 +269,16 @@ if __name__ == "__main__":
     os.umask(0o077)
     try:
         command = sys.argv[1] if len(sys.argv) > 1 else ""
-        if command == "login":
+        if command in ("login", "auth"):
             config = load_config(ROOT)
             check_config(config)
+            # Check the destination before opening the browser or consuming a one-time code.
+            read_json(ROOT / ".strava_tokens.json", private=True)
+        if command == "login":
             do_login(config)
         elif command == "auth":
             if len(sys.argv) > 2:
                 raise SyncError("用法: ./update_strava_weather.sh auth（从标准输入读取授权码，不接受命令行参数）")
-            config = load_config(ROOT)
-            check_config(config)
             if sys.stdin.isatty():
                 code = getpass.getpass("→ 粘贴授权码: ")
             else:

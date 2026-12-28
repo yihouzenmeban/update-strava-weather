@@ -17,7 +17,8 @@ from urllib.parse import urlencode, urlsplit
 
 from activity_update import build_updates, print_preview
 from peaks import SPORT_RULES, format_peak_line, match_peaks
-from strava_api import SyncError, StopBatchError, activity_id_str, check_config, put_activity, read_strava, usage_tracker
+from strava_api import (SyncError, StopBatchError, TokenError, activity_id_str, check_config,
+                        put_activity, read_strava, usage_tracker)
 from weather_template import has_weather, load_template
 from project_config import atomic_write_json, load_config, private_open as _private_open, read_json
 from title_sync import record_title_pending
@@ -478,6 +479,8 @@ def compute_peak_line(activity_id, activity, get_points=None):
         return ""
     try:
         points = get_points() if get_points is not None else get_track_points(activity_id)
+    except TokenError:
+        raise
     except (SyncError, OSError, ValueError) as error:
         print(f"⚠️ 活动 {activity_id} 轨迹获取失败，跳过山峰匹配：{error}")
         return ""
@@ -513,6 +516,8 @@ def compute_weather(args, activity, activity_id, multipoint, activity_streams, t
         # 强制加入，每点取到达时刻的天气。轨迹不可用时退回起点单点。
         try:
             samples = select_track_samples(track_samples(activity_streams()))
+        except TokenError:
+            raise
         except (SyncError, OSError, ValueError):
             samples = []
         if samples:
@@ -617,6 +622,8 @@ def process_activity(args, activity_id, activities, force=False):
         try:
             emoji, description = compute_weather(args, activity, activity_id, multipoint,
                                                  activity_streams, track_points)
+        except TokenError:
+            raise
         except SyncError:
             # 天气失败不连带山峰/通勤/可见性：先把这些改动写出去（地图样式
             # 随这次写出，单独只有地图样式时不值得多发一次 PUT），
