@@ -25,6 +25,33 @@
 
 不要在 prompt、命令行参数或日志中写入应用密钥、验证令牌、OAuth token 或网页登录 cookie。
 
+## 天气中转
+
+Muse 与其它应用共用公网出口时，可按 [Open-Meteo 官方建议](https://open-meteo.com/en/terms) 使用自己的 Cloudflare Worker。Open-Meteo 可按识别出的 Worker 身份限流。Worker 会收到天气采样点的坐标、海拔和时段。Strava 的授权、活动详情和写回由 Muse 直接处理。
+
+1. 在 Cloudflare 的 Workers & Pages 中创建 Worker，打开代码编辑器，用 [worker/open_meteo.mjs](worker/open_meteo.mjs) 的完整内容替换示例代码并部署。记下分配的 HTTPS 地址，也可以用自己的域名。
+2. 使用密码管理器生成独立的随机令牌，例如 64 位十六进制字符串。在 Worker 的 Settings → Variables and Secrets 中添加 **Secret**，命名为 `WEATHER_PROXY_TOKEN`，填入该值后部署。[Cloudflare 密钥说明](https://developers.cloudflare.com/workers/configuration/secrets/)
+3. 在 Muse 的私有 `config.local.json` 中合入下面两项，替换示例域名和令牌占位符。地址只填 HTTPS 域名，令牌填写与 Worker 相同的原始值，客户端会添加 Bearer 前缀。保留原有 `weather` 字段及其它配置。
+
+   ```json
+   {
+     "weather": {
+       "proxy_url": "https://weather.example.workers.dev",
+       "proxy_token": "<替换为同一随机令牌>"
+     }
+   }
+   ```
+
+4. 运行 `python3 project_config.py check` 校验配置。选两条有 GPS 的活动，一条在最近五天内，另一条距今超过五天，分别将示例 ID 换成真实 ID 后执行预览。预览会消耗 API 配额，详见[同步规则](README.md#同步规则)。
+
+   ```bash
+   ./update_strava_weather.sh sync --activity-id 123 --force --dry-run
+   ```
+
+   确认输出包含 `Open-Meteo (Worker)` 和天气预览。401 时核对两端令牌，503 时检查 Worker 的 Secret 及上游服务，429 时查看限流原因和恢复时间。恢复直连时同时移除 `proxy_url` 和 `proxy_token`，下次同步生效。
+
+Worker 只接受已认证的 `GET /v1/forecast` 和 `GET /v1/archive`，分别请求 Open-Meteo 的预报和历史接口。它只向上游发送天气查询参数和应用标识。可在有 Node.js 20+ 的开发机运行 `bash tests/regression.sh weather_worker` 离线验证。
+
 ## 验证部署
 
 检查本地及公网 `/health`，然后查看真实创建事件对应的 `webhook/logs/sync-<activity_id>.log`；HTTP 200 只代表事件已接收。等待时间按配置，不承诺固定完成时刻。

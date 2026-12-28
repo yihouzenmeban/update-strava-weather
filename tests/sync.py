@@ -94,11 +94,26 @@ class Response:
     def __exit__(self, *args): pass
     def read(self): return json.dumps(self.payload).encode()
 def urlopen(request, timeout=None):
+    from project_config import load_config
     url = request if isinstance(request, str) else request.full_url
-    assert url.startswith(("https://api.open-meteo.com/", "https://archive-api.open-meteo.com/")), url
+    weather = load_config()["weather"]
+    if weather.get("proxy_url"):
+        assert url.startswith(weather["proxy_url"].rstrip("/") + "/v1/")
+        assert request.get_header("Authorization") == "Bearer " + weather["proxy_token"]
+        assert request.get_header("User-agent").startswith("update-strava-weather/")
+        assert weather["proxy_token"] not in url
+    else:
+        assert url.startswith(("https://api.open-meteo.com/", "https://archive-api.open-meteo.com/")), url
+        assert isinstance(request, str) or not request.has_header("Authorization")
     with open("requests.jsonl", "a") as log:
         log.write(json.dumps({"kind": "weather", "url": url}) + "\n")
     scenario = json.loads(Path("scenario.json").read_text())
+    if "weather_429" in scenario:
+        import time
+        def fail_sleep(delay):
+            raise AssertionError(f"unexpected sleep: {delay}")
+        time.sleep = fail_sleep
+        raise urllib.error.HTTPError(url, 429, "Too Many Requests", scenario["weather_429"], None)
     if scenario.get("weather_error"):
         raise urllib.error.URLError("synthetic network failure")
     return Response(scenario["weather"])
@@ -207,6 +222,70 @@ class SyncTests(SyncFixture):
         urls = [entry["url"] for entry in self.requests() if "strava.com" in entry["url"]]
         self.assertTrue(urls)
         self.assertTrue(all(url.startswith("https://api-v3.strava.com/") for url in urls), urls)
+
+    def test_weather_proxy_handles_forecast_and_archive_with_private_auth(self):
+        origin = "https://weather.example.workers.dev"
+        self.config["weather"] = {"proxy_url": origin + "/", "proxy_token": "synthetic-value"}
+        (self.directory / "config.local.json").write_text(json.dumps(self.config))
+        series = self.scenario["weather"]["minutely_15"]
+        self.scenario["streams"] = {"latlng": {"data": [[39.9, 116.4], [40, 117]]},
+                                    "time": {"data": [0, 600]}, "altitude": {"data": [50, 120]}}
+        for days, path, field in ((1, "forecast", "minutely_15"), (10, "archive", "hourly")):
+            with self.subTest(path=path):
+                self.clear_requests()
+                start = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+                self.activity["start_date"] = start.isoformat()
+                series["time"] = [start.timestamp() + t for t in (0, 300, 600)]
+                self.scenario["weather"] = [{field: series}] * 2
+                result = self.sync("--activity-id", "123", "--force", "--dry-run")
+                self.assert_success(result)
+                self.assertNotIn("synthetic-value", result.stdout + result.stderr)
+                urls = [entry["url"] for entry in self.requests() if entry["kind"] == "weather"]
+                self.assertEqual(len(urls), 1)
+                self.assertEqual(urls[0].split("?")[0], f"{origin}/v1/{path}")
+                query = parse_qs(urlsplit(urls[0]).query)
+                self.assertIn(field, query)
+                self.assertEqual(query["elevation"], ["50,120"])
+                self.assertFalse(self.state.exists())
+
+    def test_weather_quota_pause_keeps_queue_and_force_until_retry(self):
+        self.scenario["weather_429"] = {"Retry-After": "1800", "X-RateLimit-Window": "3600"}
+        self.scenario["activities"] = [self.activity, dict(self.activity, id=124)]
+        result = self.sync("--all", "--force")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Open-Meteo HTTP 429，retry_at=", result.stderr)
+        self.assertIn("3600", result.stdout)
+        self.assertEqual(sum(r["kind"] == "weather" for r in self.requests()), 1)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["pending"], {"123": True, "124": True})
+        self.assertEqual(state["activities"], {})
+        self.assertGreater(state["weather_retry"]["until"], dt.datetime.now().timestamp() + 1700)
+        self.scenario.pop("weather_429")
+        self.clear_requests()
+        result = self.sync("--activity-id", "123")
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(any(r["kind"] == "weather" for r in self.requests()))
+        state["weather_retry"]["until"] = 1
+        self.state.write_text(json.dumps(state))
+        self.assert_success(self.sync())
+        self.assertEqual(json.loads(self.state.read_text())["pending"], {})
+        self.assertEqual(sum(r.get("method") == "PUT" for r in self.requests()), 2)
+
+    def test_weather_pause_respects_preview_existing_weather_and_switch_to_worker(self):
+        self.scenario["weather_429"] = {"Retry-After": "1800"}
+        self.assertEqual(self.sync("--activity-id", "123", "--dry-run").returncode, 1)
+        self.assertFalse(self.state.exists())
+        self.assertEqual(self.sync("--activity-id", "123").returncode, 1)
+        self.scenario.pop("weather_429")
+        self.scenario["details"] = {"124": dict(self.activity, id=124, description=BLOCK)}
+        self.clear_requests()
+        self.assert_success(self.sync("--activity-id", "124"))
+        self.assertFalse(any(r["kind"] == "weather" for r in self.requests()))
+        self.config["weather"] = {"proxy_url": "https://weather.example.org", "proxy_token": "synthetic-value"}
+        (self.directory / "config.local.json").write_text(json.dumps(self.config))
+        self.assert_success(self.sync("--activity-id", "123"))
+        self.assertEqual(sum(r["kind"] == "weather" for r in self.requests()), 1)
+        self.assertEqual(json.loads(self.state.read_text())["pending"], {})
 
     def test_activity_id_str_is_accepted_when_present(self):
         self.activity["id_str"] = "123"
@@ -1182,6 +1261,50 @@ class WeatherMathTests(unittest.TestCase):
         activity["start_date_local"] = start.strftime("%Y-%m-%dT00:00:00Z")
         with patch.object(module.urllib.request, "urlopen", return_value=io.StringIO(json.dumps({"hourly": series}))):
             self.assertEqual(module.weather_annotation(activity, (39.9, 116.4))[0], "🌙💨🥶")
+
+    def test_weather_proxy_logs_only_quota_numbers_and_keeps_auth_off_redirects(self):
+        module = self.load_module()
+        weather = {"proxy_url": "https://weather.example.org", "proxy_token": "synthetic-value"}
+        (self.config_root / "config.local.json").write_text(json.dumps({"weather": weather}))
+        response = io.StringIO("{}")
+        response.headers = {"X-RateLimit-Cost": "2.5", "X-RateLimit-Remaining": "599.0",
+                            "X-RateLimit-Window": "60", "X-RateLimit-Reset": "1900000123",
+                            "Retry-After": "synthetic-value"}
+        output = io.StringIO()
+        with patch.object(module.urllib.request, "urlopen", return_value=response) as send, \
+                contextlib.redirect_stdout(output):
+            module.fetch_weather("https://api.open-meteo.com/v1/forecast?latitude=39.9")
+        request = send.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-value")
+        redirect = urllib.request.HTTPRedirectHandler().redirect_request(
+            request, None, 302, "", {}, "https://other.example.org/")
+        self.assertFalse(redirect.has_header("Authorization"))
+        for value in ("2.5", "599.0", "60", "1900000123"):
+            self.assertIn(value, output.getvalue())
+        self.assertNotIn("synthetic-value", output.getvalue())
+        self.assertNotIn("latitude", output.getvalue())
+
+    def test_weather_429_uses_reset_for_exhausted_quota_but_not_concurrency(self):
+        module = self.load_module()
+        for remaining, delay in (("0.0", 7200), ("38", 60)):
+            headers = {"X-RateLimit-Reset": "1900007200", "X-RateLimit-Remaining": remaining}
+            error = urllib.error.HTTPError("https://example.org", 429, "", headers, None)
+            with error, patch.object(module.time, "time", return_value=1900000000):
+                self.assertEqual(module.weather_retry_delay(error), delay)
+
+    def test_weather_concurrency_logs_category_without_echoing_response(self):
+        module = self.load_module()
+        url = "https://api.open-meteo.com/v1/forecast?latitude=39.9"
+        body = io.BytesIO(b'{"reason":"Too many concurrent requests","detail":"latitude=39.9"}')
+        error = urllib.error.HTTPError(url, 429, "", {}, body)
+        output = io.StringIO()
+        with patch.object(module.urllib.request, "urlopen", side_effect=[error, io.StringIO("{}")]), \
+                patch.object(module.time, "sleep") as sleep, contextlib.redirect_stdout(output):
+            self.assertEqual(module.fetch_weather(url), {})
+        sleep.assert_called_once_with(60)
+        self.assertIn("并发", output.getvalue())
+        self.assertNotIn("latitude", output.getvalue())
+        self.assertTrue(body.closed)
 
     def test_weather_429_retries_once_after_delay(self):
         module = self.load_module()

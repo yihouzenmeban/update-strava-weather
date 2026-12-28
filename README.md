@@ -28,6 +28,7 @@ update-strava-weather/
 ├── strava_sync.py                 自动补齐天气、处理记录与并发锁
 ├── activity_update.py             活动变化字段计算与更新预览
 ├── weather_template.py            天气模板渲染、识别与替换
+├── worker/open_meteo.mjs          可选的 Cloudflare 天气中转
 ├── peaks.py                       轨迹山峰匹配与山峰行替换
 ├── peaks/                         离线 SQLite 库（不提交）及准备说明
 ├── api_usage.py                   本地 API 用量与配额预留检查
@@ -79,7 +80,7 @@ update-strava-weather/
 | --- | --- |
 | `strava` | 应用密钥、API 基址 `api_base_url`、OAuth 等待超时、列表默认数量及令牌提前刷新时间 |
 | `title` | 标题模板 `template`、标题更新开关 `enabled`、越野跑中文时段标题翻译开关 `translate_trail_run`（默认关） |
-| `weather` | 模板正文 `template`、可选外部模板路径 `template_file`、山峰匹配开关 `reorder_summitbag`（沿用旧名称）、轨迹多点采样开关 `track_multipoint`（默认开）、覆盖 gearaut 开关 `override_gearaut`（默认关，见同步规则） |
+| `weather` | 模板正文 `template`、可选外部模板路径 `template_file`、山峰匹配开关 `reorder_summitbag`（沿用旧名称）、轨迹多点采样开关 `track_multipoint`（默认开）、覆盖 gearaut 开关 `override_gearaut`（默认关，见同步规则）、[天气中转](MUSE.md#天气中转) `proxy_url` 和 `proxy_token` |
 | `map_style` | 地图样式开关 `enabled`、有功率数据时样式 `power`、无功率数据时样式 `no_power` |
 | `sync` | 分页大小、首次扫描及增量重叠天数 |
 | `webhook` | 验证令牌、同步延迟、监听地址及端口、回调路径、个人 Hooks |
@@ -143,7 +144,15 @@ python3 project_config.py migrate
 
 当前同步可能提交的字段为 `name`、`description`、`selected_polyline_style`、`commute`、`hide_from_home` 和 `visibility`。标题与描述比较前后内容，仅提交变化字段；地图样式无法读回，有其它改动时随同提交，已有天气时也可单独提交样式。相关条件见 [地图样式](#地图样式) 和 [通勤修正](#通勤修正)。改动合并为一次 PUT，没有待提交字段时不写入。例外：天气查询失败时，山峰、地图样式、通勤、可见性改动先单独写出，活动留队列等天气下轮补上，不因天气失败连带推迟。
 
-普通单条失败保留队列并继续其它活动，下次默认同步仍会重试范围外的积压；活动处理阶段上抛的 401、403 或 429 会停止本轮。天气请求（Open-Meteo）例外：429 先按 `Retry-After`（无此响应头时 60 秒，上限 300 秒）等一会儿重试一次，两次都 429 才停止本轮——它按出口 IP 限流，与 Strava 的账户级配额不是一回事。活动返回 404 时记为 `gone` 并移出队列，不反复重试；404 也可能表示无访问权限，不能据此断言活动已删除。部分失败返回非零退出码。山峰轨迹获取错误会警告并降级为空山峰结果，包括该路径上的授权和限流错误；天气及写回流程仍可能继续。
+普通单条失败保留队列并继续其它活动，下次默认同步仍会重试范围外的积压。活动处理阶段上抛的 401、403 或 429 会停止本轮，天气 429 的短时重试见下文。活动返回 404 时记为 `gone` 并移出队列，不反复重试。404 也可能表示无访问权限，不能据此断言活动已删除。部分失败返回非零退出码。山峰轨迹获取错误会警告并降级为空山峰结果，包括该路径上的授权和限流错误，天气及写回流程仍可能继续。
+
+Open-Meteo 默认直连。共享出口可按 [Muse 天气中转](MUSE.md#天气中转) 配置自己的 Cloudflare Worker，近期和历史查询共用该入口。启用后中转失败按天气请求失败处理，切换回直连需同时移除两项配置。
+
+- 天气 429 优先按 `Retry-After` 秒数等待。缺失或无效时，若剩余额度为零，采用 `X-RateLimit-Reset` 指定的未来时间，其余情况等 60 秒。等待不超过 300 秒时原请求重试一次。
+- 等待超过 300 秒或再次收到 429 时，本轮结束并释放同步锁。正式同步保留队列和强制重算标记，将出口及恢复时间写入 `.strava_weather_state.json`。到期前，同一出口再次遇到需要查天气的活动会暂停。切换出口可立即查询。预览会遵守已有等待时间，只读处理记录。
+- 到期后运行默认 `sync` 补齐积压。单条 webhook 只处理对应 ID，自动补漏可用[定时同步](#定时与手动调用)。`bash backfill_all.sh` 遇到天气限流会等到日志中 `retry_at` 指定的时间再继续补扫。
+
+天气请求日志按响应头记录本次消耗 `X-RateLimit-Cost`、剩余额度 `X-RateLimit-Remaining`、窗口秒数 `X-RateLimit-Window`、重置时间戳 `X-RateLimit-Reset` 和 `Retry-After`。429 还会标记能识别的并发、分钟、小时或每日限流原因。多坐标请求按采样点累加额度，独立于 Strava 配额。详见 [Open-Meteo 限流规则](https://github.com/open-meteo/open-meteo/blob/main/docs/api-rate-limiting.md)。
 
 分页失败或扫描中断不推进扫描进度，已发现任务保留在队列；再次运行默认 `sync` 会覆盖原范围。`--dry-run` 或 `DRY_RUN=1` 会读取真实 API，但不写活动、队列、处理结果或扫描进度；请求仍消耗 API 配额，并更新本地用量记录。
 

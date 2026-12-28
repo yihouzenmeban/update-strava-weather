@@ -118,6 +118,14 @@ def validate(config):
             raise ValueError(f"配置 rate_limit.reserve_{base} 必须小于 {base}")
     if not config["weather"]["template"].strip():
         raise ValueError("配置 weather.template 不能为空")
+    proxy_url = config["weather"]["proxy_url"]
+    proxy_token = config["weather"]["proxy_token"]
+    if proxy_url or proxy_token:
+        label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        if not re.fullmatch(rf"https://(?:{label}\.)+{label}/?", proxy_url):
+            raise ValueError("配置 weather.proxy_url 必须为 https:// 开头的中转域名")
+        if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", proxy_token):
+            raise ValueError("配置 weather.proxy_token 必须为有效的 Bearer 令牌")
     map_style = config["map_style"]
     if type(map_style["enabled"]) is not bool:
         raise ValueError("配置 map_style.enabled 必须为布尔值")

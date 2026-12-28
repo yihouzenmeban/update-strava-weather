@@ -15,7 +15,7 @@ import sys
 import tempfile
 import time
 import urllib.error
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from activity_update import build_updates, print_preview
 from strava_api import SyncError, StopBatchError, check_config, put_activity, read_strava, usage_tracker
@@ -36,21 +36,65 @@ def peak_helpers():
 ROOT = Path(__file__).resolve().parent
 FIELDS = ("temperature_2m", "apparent_temperature", "relative_humidity_2m", "wind_speed_10m")
 VARIABLES = ",".join(FIELDS + ("weather_code",))
-# Open-Meteo 429 只等一会儿重试一次（与 Strava 限流不同：那是账户级配额，触线即停）。
-# 免费档无 key、按出口 IP 限流，共享出口的他人突发流量也可能触发；等一分钟通常就恢复。
+# 只在持有同步锁时短等一次，长时间限流交给之后的同步。
 WEATHER_RETRY_DELAY_SECONDS = 60
 WEATHER_RETRY_MAX_DELAY_SECONDS = 300
 
 
-def weather_retry_delay(error):
-    """Open-Meteo 429 的重试等待秒数：优先用 Retry-After，否则 60 秒，上限 300 秒。"""
-    headers = getattr(error, "headers", None) or {}
-    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+class WeatherPause(StopBatchError):
+    def __init__(self, until, origin):
+        self.retry = {"until": until, "origin": origin}
+        reset = dt.datetime.fromtimestamp(until, dt.timezone.utc).isoformat()
+        super().__init__(f"Open-Meteo HTTP 429，retry_at={until}，请在 {reset} 后重试")
+
+
+def weather_limit_reason(error):
+    """只识别已知错误，避免把回显的请求参数写入日志。"""
+    from http.client import HTTPException
+
     try:
-        delay = int(raw)
-    except (TypeError, ValueError):
-        return WEATHER_RETRY_DELAY_SECONDS
-    return min(max(delay, 1), WEATHER_RETRY_MAX_DELAY_SECONDS)
+        payload = json.loads(error.read(4096))
+    except (ValueError, OSError, HTTPException):
+        return None
+    reason = payload.get("reason") if isinstance(payload, dict) else None
+    if isinstance(reason, str):
+        for prefix, label in (("Too many concurrent requests", "并发过高"),
+                              ("Minutely API request limit exceeded", "分钟额度耗尽"),
+                              ("Hourly API request limit exceeded", "小时额度耗尽"),
+                              ("Daily API request limit exceeded", "每日额度耗尽")):
+            if reason.startswith(prefix):
+                return label
+    return None
+
+
+def log_weather_quota(response, origin):
+    headers = getattr(response, "headers", None) or {}
+    values = []
+    if getattr(response, "code", None) == 429:
+        values.append(weather_limit_reason(response) or "限流")
+    for name in ("X-RateLimit-Cost", "X-RateLimit-Remaining", "X-RateLimit-Window",
+                 "X-RateLimit-Reset", "Retry-After"):
+        value = headers.get(name, "").strip()
+        if re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]+)?", value):
+            values.append(f"{name}={value}")
+    if values or origin:
+        route = "Worker" if origin else "直连"
+        print(f"→ Open-Meteo ({route})", *values)
+
+
+def weather_retry_delay(error):
+    """并发过高也可能返回 429，只有额度耗尽时才按窗口重置时间等待。"""
+    headers = error.headers or {}
+    retry = headers.get("Retry-After", "").strip()
+    if re.fullmatch(r"[0-9]{1,9}", retry):
+        return max(1, int(retry))
+    remaining = headers.get("X-RateLimit-Remaining", "").strip()
+    reset = headers.get("X-RateLimit-Reset", "").strip()
+    if re.fullmatch(r"0+(?:\.0+)?", remaining) and re.fullmatch(r"[0-9]{1,10}", reset):
+        delay = math.ceil(int(reset) - time.time())
+        if delay > 0:
+            return delay
+    return WEATHER_RETRY_DELAY_SECONDS
 
 
 class BudgetPause(SyncError):
@@ -98,8 +142,16 @@ def load_state(path):
             or any(value is not None and (type(value) is not int or value < 0)
                    for value in (data["last_scan"], data.get("scan_from")))):
         raise SyncError("处理记录格式错误，请检查 .strava_weather_state.json")
-    return {"version": 2, "activities": activities, "pending": pending,
-            "last_scan": data["last_scan"], "scan_from": data.get("scan_from")}
+    state = {"version": 2, "activities": activities, "pending": pending,
+             "last_scan": data["last_scan"], "scan_from": data.get("scan_from")}
+    retry = data.get("weather_retry")
+    if retry is not None:
+        if (not isinstance(retry, dict) or not isinstance(retry.get("origin"), str)
+                or type(retry.get("until")) is not int or not 0 <= retry["until"] < 10**10):
+            raise SyncError("天气重试时间无效，请检查 .strava_weather_state.json")
+        if retry["until"] > time.time():
+            state["weather_retry"] = retry
+    return state
 
 
 def save_state(path, state):
@@ -174,23 +226,37 @@ def coordinates(value):
 
 
 def fetch_weather(url):
-    """Fetch an Open-Meteo payload; 429 waits per Retry-After and retries once."""
+    """Fetch the same weather payload directly or via the configured Worker."""
     import urllib.request
+
+    config = load_config(ROOT)
+    weather = config["weather"]
+    origin = weather["proxy_url"].rstrip("/")
+    request = url
+    if origin:
+        parts = urlsplit(url)
+        request = urllib.request.Request(origin + parts.path + "?" + parts.query,
+                                         headers={"User-Agent": "update-strava-weather/1.0"})
+        request.add_unredirected_header("Authorization", "Bearer " + weather["proxy_token"])
 
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(url, timeout=load_config(ROOT)["http"]["weather_timeout_seconds"]) as response:
+            with urllib.request.urlopen(request, timeout=config["http"]["weather_timeout_seconds"]) as response:
+                log_weather_quota(response, origin)
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            error.close()
-            if error.code == 429 and attempt == 0:
+            with error:
+                log_weather_quota(error, origin)
+            if error.code == 429:
                 delay = weather_retry_delay(error)
+                if attempt or delay > WEATHER_RETRY_MAX_DELAY_SECONDS:
+                    raise WeatherPause(math.ceil(time.time() + delay), origin) from None
                 print(f"⏳ Open-Meteo 429，等待 {delay} 秒后重试")
                 time.sleep(delay)
                 continue
-            if error.code in (401, 403, 429):
+            if error.code in (401, 403):
                 raise StopBatchError(f"Open-Meteo HTTP {error.code}，停止本轮处理，待处理记录已保留") from None
-            raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
+            raise SyncError(f"Open-Meteo 请求失败（状态码 {error.code}），未记录成功，下次可重试") from None
         except (urllib.error.URLError, OSError, ValueError):
             raise SyncError("Open-Meteo 请求失败，未记录成功，下次可重试") from None
 
@@ -511,9 +577,11 @@ def process_activity(args, activity_id, activities, force=False):
                          and activity["distance"] > 20000)))
     multipoint = getattr(args, "track_multipoint", True) or override
     existing_weather = has_weather(activity.get("description"), args.weather_template)
+    needs_weather = override or force or not existing_weather
+    if needs_weather and args.weather_retry_until > time.time():
+        raise WeatherPause(args.weather_retry_until, args.weather_origin)
     # 只有真要算多点天气时才拉海拔、时间流；只做山峰匹配时坐标流就够。
-    streams_multipoint = (multipoint and args.latitude is None
-                          and (override or force or not existing_weather))
+    streams_multipoint = multipoint and args.latitude is None and needs_weather
     streams_cache, streams_error = None, None
 
     def activity_streams():
@@ -549,7 +617,7 @@ def process_activity(args, activity_id, activities, force=False):
                       and (activity.get("commute") or commute_fix)
                       and activity.get("visibility") != "only_me")
     map_style = map_style_for(args, activity)
-    if not force and not override and existing_weather:
+    if not needs_weather:
         # 天气已由 gearaut 或我方写好（我方是兜底）：天气步跳过，
         # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing。
         # 覆盖范围内的活动不走这里，走下方 else 分支重算替换。
@@ -696,6 +764,7 @@ def parse_args():
     args.map_style = config["map_style"]
     args.track_multipoint = config["weather"]["track_multipoint"]
     args.override_gearaut = config["weather"]["override_gearaut"]
+    args.weather_origin = config["weather"]["proxy_url"].rstrip("/")
     args.dry_run = args.dry_run or os.environ.get("DRY_RUN") == "1"
     if args.template is not None and not args.template.strip():
         parser.error("--template 必须指定天气模板文件路径")
@@ -742,6 +811,8 @@ def main():
                 return 0
             state_path = ROOT / ".strava_weather_state.json"
             state = load_state(state_path)
+            retry = state.get("weather_retry", {})
+            args.weather_retry_until = retry["until"] if retry.get("origin") == args.weather_origin else 0
             usage = args.usage
             require_budget(usage)
             selected = discover(args, state, state_path, int(dt.datetime.now(dt.timezone.utc).timestamp()), usage)
@@ -762,6 +833,11 @@ def main():
                         print(f"🗑️ 活动 {activity_id} 返回 404，已从待处理队列清除")
                         continue
                     failures += 1
+                    if isinstance(error, WeatherPause) and not args.dry_run:
+                        state["weather_retry"] = error.retry
+                        save_state(state_path, state)
+                        # 补扫驱动器从本轮日志末尾读取重试时间。
+                        sys.stdout.flush()
                     print(f"❌ 活动 {activity_id}: {error}", file=sys.stderr)
                     if isinstance(error, StopBatchError):
                         break

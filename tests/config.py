@@ -77,6 +77,27 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "override_gearaut"):
             self.load()
 
+    def test_weather_proxy_requires_https_origin_and_private_bearer_token(self):
+        weather = self.load()["weather"]
+        self.assertEqual((weather["proxy_url"], weather["proxy_token"]), ("", ""))
+        origin = "https://weather.example.workers.dev/"
+        secret = "synthetic-value"
+        self.write({"weather": {"proxy_url": origin, "proxy_token": secret}})
+        self.assertEqual(self.load()["weather"]["proxy_token"], secret)
+        shutil.copy2(ROOT / "project_config.py", self.root)
+        result = subprocess.run([sys.executable, "project_config.py", "shell"], cwd=self.root,
+                                capture_output=True, text=True, env={})
+        self.assertEqual(result.returncode, 0)
+        self.assertNotIn(secret, result.stdout + result.stderr)
+        for url, token in (("", secret), (origin, ""), ("http://example.org", secret),
+                           ("https://user@example.org", secret), (origin + "path", secret),
+                           (origin + "?q=1", secret), (origin + "#fragment", secret),
+                           (origin, secret + "\r\nHeader"), (origin, " ")):
+            self.write({"weather": {"proxy_url": url, "proxy_token": token}})
+            with self.assertRaisesRegex(ValueError, "weather.proxy") as caught:
+                self.load()
+            self.assertNotIn(secret, str(caught.exception))
+
     def test_title_defaults_and_partial_customization(self):
         self.assertEqual(self.load()["title"], {"enabled": True, "template": "{title} {emoji}",
                                                "translate_trail_run": False})
@@ -265,6 +286,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "calls").read_text().splitlines(), ["called", "called"])
         self.assertEqual((self.root / "sleeps").read_text().splitlines(), ["7"])
+
+    def test_backfill_waits_for_weather_reset_before_rescanning(self):
+        for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):
+            shutil.copy2(ROOT / name, self.root)
+        self.write({"backfill": {"max_rounds": 1, "rate_retry_seconds": 7}})
+        entry = self.root / "update_strava_weather.sh"
+        entry.write_text('#!/bin/bash\necho "Open-Meteo HTTP 429，retry_at=$(($(date +%s) + 1800))" >&2\nexit 1\n')
+        entry.chmod(0o755)
+        (self.root / "bin").mkdir()
+        sleeper = self.root / "bin/sleep"
+        sleeper.write_text('#!/bin/bash\necho "$1" >> sleeps\n')
+        sleeper.chmod(0o755)
+        subprocess.run(["bash", "backfill_all.sh"], cwd=self.root, check=True, timeout=10,
+                       env={"PATH": f'{self.root / "bin"}:{os.environ["PATH"]}'})
+        self.assertIn(int((self.root / "sleeps").read_text()), range(1790, 1801))
 
     def test_backfill_retries_only_the_round_that_hit_the_lock(self):
         for name in ("backfill_all.sh", "strava_common.sh", "project_config.py"):

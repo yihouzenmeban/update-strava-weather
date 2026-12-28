@@ -47,6 +47,15 @@ while [ "$round" -lt "$MAX_ROUNDS" ]; do
     echo "授权失效，停止重试，请手动 login" >> "$LOG"
     break
   fi
+  if [[ "$round_tail" =~ Open-Meteo\ HTTP\ 429，retry_at=([0-9]{1,10}) ]]; then
+    sleep_for=$((10#${BASH_REMATCH[1]} - $(date +%s)))
+    if [ "$sleep_for" -gt 0 ]; then
+      echo "天气限流，等待 ${sleep_for}s 后重试" >> "$LOG"
+      sleep "$sleep_for"
+    fi
+    fast429=0
+    continue
+  fi
   if [ "$elapsed" -lt "$BACKFILL_FAST_FAILURE_SECONDS" ]; then
     fast429=$((fast429 + 1))
   else

@@ -269,6 +269,7 @@ case "${1:-all}" in
   security) python3 "$ROOT_DIR/tests/security.py" ;;
   config) python3 "$ROOT_DIR/tests/config.py" ;;
   sync) python3 "$ROOT_DIR/tests/sync.py" ;;
+  weather_worker) node --test "$ROOT_DIR/tests/weather_worker.mjs" ;;
   title_sync) python3 "$ROOT_DIR/tests/title_sync.py" ;;
   api_usage) python3 "$ROOT_DIR/tests/api_usage.py" ;;
   peaks) python3 "$ROOT_DIR/tests/peaks.py" ;;
@@ -284,6 +285,11 @@ case "${1:-all}" in
     python3 "$ROOT_DIR/tests/activity_update.py"
     python3 "$ROOT_DIR/tests/security.py"
     python3 "$ROOT_DIR/tests/sync.py"
+    if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)'; then
+      node --test "$ROOT_DIR/tests/weather_worker.mjs"
+    else
+      echo "SKIP: Worker tests require Node.js 20+"
+    fi
     python3 "$ROOT_DIR/tests/title_sync.py"
     python3 "$ROOT_DIR/tests/api_usage.py"
     python3 "$ROOT_DIR/tests/peaks.py"
