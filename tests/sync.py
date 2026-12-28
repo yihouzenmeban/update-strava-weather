@@ -1250,15 +1250,14 @@ class WeatherMathTests(unittest.TestCase):
 
     def test_update_uses_snapshot_and_validates_put_response(self):
         module = self.load_module()
-        args = module.argparse.Namespace(dry_run=False, reorder_summitbag=True,
-                                         weather_template=module.load_template(),
-                                         title_config=module.load_config(self.config_root)["title"])
+        args = module.argparse.Namespace(dry_run=False)
         activity = {"id": 123, "name": "晨跑", "description": "手写备注"}
+        updates = {"description": "手写备注\n天气说明"}
         with patch.object(module, "put_activity", return_value={"id_str": "999"}) as put, \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(module.SyncError):
-                module.update_activity(args, activity, description="天气说明")
-            put.assert_called_once_with("123", {"description": "手写备注\n天气说明"})
+                module.update_activity(args, activity, updates)
+            put.assert_called_once_with("123", updates)
         self.assertEqual(activity["description"], "手写备注")
 
     def test_current_and_legacy_weather_signatures_are_recognized(self):

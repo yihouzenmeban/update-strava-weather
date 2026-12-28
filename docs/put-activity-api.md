@@ -2,7 +2,7 @@
 
 > 历史实测记录：2026-10-19 创建手动测试活动，逐字段 PUT 后通过 GET 或网页验证；测试活动已删除。下表中的“文档是否列出”指当时的公开文档，并非当前支持承诺。手动活动的距离、用时结果不能外推为所有 GPS 活动均可修改。
 
-本页是接口研究资料；当前仓库同步只提交 `name` / `description`。阅读本页不意味着可以创建测试活动或修改其它字段，真实写入仍需处于用户授权范围。网页 session 与表单字段另见 [网页接口分析](web-activity-api.md)。
+本页记录历史接口实测。当前脚本的写入字段见 [同步规则](../README.md#同步规则)，真实写入须处于用户授权范围。网页 session 与表单字段另见 [网页接口分析](web-activity-api.md)。
 
 ## 实测接受的字段
 
@@ -67,15 +67,16 @@
 
 ## 示例
 
-以下从仓库根目录使用 Bash 执行，需已有有效且未过期的令牌缓存；这个低层示例不自动刷新令牌。`123` 为虚构 ID，替换为明确获准修改的活动。共享请求函数把授权头经标准输入传给 curl，避免 token 出现在外部进程参数中；不要开启跟踪或输出变量。示例仅演示地图样式写入，仍须另行读取网页确认效果。
+在仓库根目录执行前，先将 `ACTIVITY_ID` 设为明确获准修改的活动 ID 并导出。下面的示例直接写入坡度地图样式。共享请求函数会按需刷新令牌并记录用量。写入后请在网页确认地图样式。
 
 ```bash
-set +x
-SCRIPT_DIR="$PWD"
-source "$SCRIPT_DIR/strava_common.sh"
-ACCESS=$(token_field access_token)
-AID=123
-strava_curl "$ACCESS" --fail -X PUT "${STRAVA_API_BASE_URL}/activities/$AID" \
-  --data-urlencode "selected_polyline_style=gradient" --output /dev/null
-unset ACCESS
+python3 - <<'PY'
+import os
+from strava_api import activity_id_str, put_activity
+
+activity_id = os.environ["ACTIVITY_ID"]
+response = put_activity(activity_id, {"selected_polyline_style": "gradient"})
+if activity_id_str(response) != activity_id:
+    raise SystemExit("写入响应的活动 ID 与请求不一致")
+PY
 ```

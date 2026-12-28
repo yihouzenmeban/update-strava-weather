@@ -405,14 +405,7 @@ def track_weather_annotation(activity, samples, template=None):
     return render_weather(ranges, emoji, template)
 
 
-def update_activity(args, activity, emoji="", description="", peak_line="", reorder_only=False,
-                    map_style="", commute_fix=False, visibility_fix=False, *, updates=None):
-    if updates is None:
-        updates = build_updates(
-            activity, template=args.weather_template, title_config=args.title_config,
-            emoji=emoji, description=description, peak_line=peak_line,
-            reorder_enabled=args.reorder_summitbag, reorder_only=reorder_only, map_style=map_style,
-            commute_fix=commute_fix, visibility_fix=visibility_fix)
+def update_activity(args, activity, updates, *, reorder_only=False):
     if not updates:
         print("⏭️ 没有需要提交的变化，不更新")
         return "existing" if reorder_only else "updated"
@@ -612,13 +605,12 @@ def process_activity(args, activity_id, activities, force=False):
         # 天气已由 gearaut 或我方写好（我方是兜底）：天气步跳过，
         # 山峰/地图/通勤/可见性的改动攒成一次 PUT；无改动时脚本返回 existing。
         # 覆盖范围内的活动不走这里，走下方 else 分支重算替换。
-        status = update_activity(args, activity, reorder_only=True, updates=build(reorder_only=True))
+        status = update_activity(args, activity, build(reorder_only=True), reorder_only=True)
         if status == "existing":
             print(f"⏭️ 活动 {activity_id} 天气已处理，无其它待改项")
             record_title_pending(activity, args.dry_run, root=ROOT)
             return None if cached else "existing"
     else:
-        emoji = description = None
         try:
             emoji, description = compute_weather(args, activity, activity_id, multipoint,
                                                  activity_streams, track_points)
@@ -630,9 +622,9 @@ def process_activity(args, activity_id, activities, force=False):
             # 再抛错让活动留 pending，天气下轮重试时补上。
             ancillary = build(reorder_only=True)
             if set(ancillary) - {"selected_polyline_style"}:
-                update_activity(args, activity, reorder_only=True, updates=ancillary)
+                update_activity(args, activity, ancillary, reorder_only=True)
             raise
-        status = update_activity(args, activity, updates=build(emoji, description))
+        status = update_activity(args, activity, build(emoji, description))
     # 标题已定稿：36 小时内新活动记入标题同步缓存（旧活动补扫不记）。
     record_title_pending(activity, args.dry_run, root=ROOT)
     return status

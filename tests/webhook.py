@@ -91,7 +91,8 @@ class WebhookTests(SyncFixture):
 
         def spawn(command, **kwargs):
             self.assertEqual(command, ["/bin/bash", "-c", 'sleep "$1"; exec "$2" sync --activity-id "$3"',
-                                       "delayed-sync", str(self.receiver.SYNC_DELAY_SECONDS), str(self.receiver.SYNC_SCRIPT), "123"])
+                                       "delayed-sync", str(self.receiver.CONFIG["sync_delay_seconds"]),
+                                       str(self.receiver.SYNC_SCRIPT), "123"])
             self.assertTrue(kwargs["start_new_session"])
             self.assertEqual(Path(kwargs["cwd"]), self.directory.resolve())
             child = real_popen(command, env=self.environment, **kwargs)
@@ -245,9 +246,9 @@ class WebhookTests(SyncFixture):
             for config, expected in (({}, 60), ({"sync_delay_seconds": 120}, 120), ({"sync_delay_seconds": 0}, 0)):
                 with self.subTest(config=config):
                     (self.directory / "config.local.json").write_text(json.dumps(dict(self.config, webhook=config)))
-                    self.assertEqual(self.receiver.sync_delay_seconds(), expected)
+                    self.assertEqual(self.receiver.load_config()["sync_delay_seconds"], expected)
             os.environ["WEBHOOK_SYNC_DELAY_SECONDS"] = "30"
-            self.assertEqual(self.receiver.sync_delay_seconds(), 30)
+            self.assertEqual(self.receiver.load_config()["sync_delay_seconds"], 30)
 
     def test_invalid_delay_is_rejected_before_any_worker_starts(self):
         with patch.dict(os.environ):
@@ -256,18 +257,18 @@ class WebhookTests(SyncFixture):
                 with self.subTest(value=value):
                     (self.directory / "config.local.json").write_text(json.dumps(dict(self.config, webhook={"sync_delay_seconds": value})))
                     with self.assertRaisesRegex(ValueError, "sync_delay_seconds"):
-                        self.receiver.sync_delay_seconds()
+                        self.receiver.load_config()
             (self.directory / "config.local.json").write_text(json.dumps(self.config))
             for value in ("-1", "1.5", "", "abc"):
                 os.environ["WEBHOOK_SYNC_DELAY_SECONDS"] = value
                 with self.subTest(environment=value), self.assertRaisesRegex(ValueError, "WEBHOOK_SYNC_DELAY_SECONDS"):
-                    self.receiver.sync_delay_seconds()
+                    self.receiver.load_config()
         self.assertEqual(self.children, [])
 
     def test_configurable_delay_reaches_the_detached_worker(self):
         for delay in (0, 120):
             with self.subTest(delay=delay), patch.dict(os.environ, {"WEBHOOK_SYNC_DELAY_SECONDS": str(delay)}):
-                self.receiver.SYNC_DELAY_SECONDS = self.receiver.sync_delay_seconds()
+                self.receiver.CONFIG = self.receiver.load_config()
                 self.environment["WEBHOOK_TEST_EXPECTED_DELAY"] = str(delay)
                 self.assert_result(DEFAULT, DEFAULT)
                 recorded = (self.directory / "webhook-delays.jsonl").read_text().splitlines()

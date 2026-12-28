@@ -97,7 +97,7 @@ update-strava-weather/
 
 ### Strava API 基址与活动 ID
 
-- 基址 `strava.api_base_url` 默认 `https://www.strava.com/api/v3`，全部 Strava 请求（天气标注、标题同步、令牌刷新、山峰排序）都走这一处配置。Strava 官方变更日志（2026-06-01 条目）写明新基址 `https://api-v3.strava.com` 自 2027-01-04 起可用，旧址未公布停用日期。
+- 基址 `strava.api_base_url` 默认 `https://www.strava.com/api/v3`，天气标注、标题同步、令牌刷新和 webhook 订阅共用这一处配置。Strava 官方变更日志（2026-06-01 条目）写明新基址 `https://api-v3.strava.com` 自 2027-01-04 起可用，旧址未公布停用日期。
 - 切换：2027-01-04 新址上线后，先用新址实测一次（`./update_strava_weather.sh get` 读一条活动），确认通了再在 `config.local.json` 里加一行 `"strava": {"api_base_url": "https://api-v3.strava.com"}`；旧址在官方公布停用日期前一直可用，不用抢切。
 - 活动 ID：Strava 自 2020 年起已用 64 位整数 ID（当前活动 ID 已是 11 位、超过 32 位上限，脚本一直按原样处理、无截断）；2026-11-13 官方在活动与运动员上加了字符串字段 `id_str`，供处理不了 64 位整数的应用使用。脚本在比对 ID、记进度键时优先用 `id_str`，缺失时回落到数字 ID 的字符串形式。
 
@@ -190,7 +190,8 @@ ACTIVITY_ID=123 ./update_strava_weather.sh streams
 
 只读命令的标准输出仅包含 API JSON，可重定向到文件或交给 Python 解析；授权/刷新提示和错误写入标准错误。HTTP 错误、网络错误、无效 JSON 均以非零退出码结束，列表为空时返回 `[]`。
 
-更新单个活动（交互确认）：
+手动更新单个活动时，读取活动、生成预览和确认写入共用本次启动时的配置。配置修改在下次运行时生效。
+
 ```bash
 ACTIVITY_ID=123 \
 WEATHER_EMOJI='☁️🥵' \

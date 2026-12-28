@@ -50,9 +50,12 @@ Strava 新活动产生时，官方 webhook 把事件推送到你的公网回调�
 下面示例在仓库根目录读取共享配置，将注册表单通过标准输入传给 curl，不输出响应中的订阅资料。仅在部署者要求注册订阅且确认配置正确时执行；接收器应已启动并生成验证令牌。
 
 ```bash
+(
 set +x
-set -o pipefail
-python3 - <<'PY' | curl -q -fsS --max-time 60 --output /dev/null --write-out 'HTTP %{http_code}\n' --data-binary @- "${STRAVA_API_BASE_URL:-https://www.strava.com/api/v3}/push_subscriptions"
+set -eo pipefail
+settings=$(python3 project_config.py shell)
+eval "$settings"
+python3 - <<'PY' | curl -q -fsS --max-time 60 --output /dev/null --write-out 'HTTP %{http_code}\n' --data-binary @- "${STRAVA_API_BASE_URL%/}/push_subscriptions"
 import sys
 from urllib.parse import urlencode
 from project_config import load_config
@@ -68,6 +71,7 @@ if not all((form["client_id"], form["client_secret"], form["verify_token"], conf
     raise SystemExit("缺少订阅配置，请先完成接收器配置")
 sys.stdout.write(urlencode(form))
 PY
+)
 ```
 
 订阅查询也须将密钥经标准输入或私有文件传递；勿使用 `curl -G -d client_secret=...` 把密钥放入进程参数。以实际订阅查询及回调验证结果确认注册完成。

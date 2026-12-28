@@ -115,7 +115,7 @@ def exchange_auth_code(config, code):
 def do_login(config):
     from strava_oauth import authorize
     try:
-        code = authorize(config["strava"]["client_id"])
+        code = authorize(config["strava"]["client_id"], timeout=config["strava"]["oauth_timeout_seconds"])
     except (OSError, RuntimeError, ValueError) as error:
         raise SyncError(f"Strava 授权未完成：{error}") from None
     if not code:
@@ -230,8 +230,10 @@ def activity_endpoint(activity_id):
     return f"activities/{activity_id}"
 
 
-def read_strava(command, activity_id=None, allow_missing=False, extra=None, arguments=(), *, interactive=False):
-    config = load_config(ROOT)
+def read_strava(command, activity_id=None, allow_missing=False, extra=None, arguments=(), *,
+                interactive=False, config=None):
+    if config is None:
+        config = load_config(ROOT)
     options = ChainMap(extra, os.environ) if extra else os.environ
     if command == "list":
         count = str((arguments and arguments[0]) or config["strava"]["list_count"])
@@ -260,8 +262,10 @@ def read_strava(command, activity_id=None, allow_missing=False, extra=None, argu
     return request(config, "GET", endpoint, allow_missing=allow_missing, interactive=interactive)
 
 
-def put_activity(activity_id, updates, *, interactive=False):
-    return request(load_config(ROOT), "PUT", activity_endpoint(activity_id),
+def put_activity(activity_id, updates, *, interactive=False, config=None):
+    if config is None:
+        config = load_config(ROOT)
+    return request(config, "PUT", activity_endpoint(activity_id),
                    body=updates, interactive=interactive, report_status=True)
 
 

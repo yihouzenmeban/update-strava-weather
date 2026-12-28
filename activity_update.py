@@ -85,7 +85,7 @@ def manual_update(dry_run=False):
     try:
         config = load_config()
         check_config(config)
-        template = load_template(os.environ.get("WEATHER_TEMPLATE_FILE"))
+        template = load_template(config=config["weather"])
         snapshot = os.environ.get("STRAVA_SYNC_ACTIVITY_FILE", "")
         if snapshot:
             try:
@@ -95,7 +95,7 @@ def manual_update(dry_run=False):
                 return 1
         else:
             print(f"→ 拉取活动 {activity_id} 当前内容...")
-            activity = read_strava("get", activity_id, interactive=True)
+            activity = read_strava("get", activity_id, interactive=True, config=config)
         if not isinstance(activity, dict) or activity_id_str(activity) != activity_id:
             print("❌ 活动 ID 与目标不一致或数据无效", file=sys.stderr)
             return 1
@@ -133,7 +133,7 @@ def manual_update(dry_run=False):
             return 1
     print(f"→ 正在更新活动 {activity_id} ...")
     try:
-        response = put_activity(activity_id, updates, interactive=True)
+        response = put_activity(activity_id, updates, interactive=True, config=config)
     except (SyncError, OSError, ValueError) as error:
         print(f"❌ {error}", file=sys.stderr)
         return 1

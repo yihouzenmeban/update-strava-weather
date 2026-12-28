@@ -225,8 +225,9 @@ class WeatherTemplate:
         return "".join(output)
 
 
-def load_template(path=None):
-    config = load_config(ROOT)["weather"]
+def load_template(path=None, *, config=None):
+    if config is None:
+        config = load_config(ROOT)["weather"]
     selected = path or config["template_file"]
     if not selected:
         return WeatherTemplate(config["template"])

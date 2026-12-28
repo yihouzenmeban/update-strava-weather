@@ -71,6 +71,20 @@ class ActivityUpdateTests(unittest.TestCase):
                     patch("activity_update.load_template", return_value=self.template):
                 return manual_update(dry_run=True)
 
+    def test_manual_update_uses_one_config_for_template_get_and_put(self):
+        config = {"strava": {"client_id": "offline", "client_secret": "offline"},
+                  "title": self.title, "weather": {"reorder_summitbag": False, "template_file": "",
+                                                   "template": "天气 {t_min:.1f}°C"}}
+        env = {"ACTIVITY_ID": "123", "WEATHER_DESC": "天气 18.0°C", "YES": "1"}
+        with patch.dict(os.environ, env, clear=True), \
+                patch("activity_update.load_config", return_value=config) as load, \
+                patch("weather_template.load_config", load), patch("strava_api.load_config", load), \
+                patch("strava_api.request", return_value=self.activity) as request:
+            self.assertEqual(manual_update(), 0)
+        load.assert_called_once()
+        self.assertEqual([call.args[1] for call in request.call_args_list], ["GET", "PUT"])
+        self.assertEqual(request.call_args.kwargs["body"], {"description": "手写备注\n天气 18.0°C"})
+
     def test_main_accepts_id_str_match(self):
         activity = dict(self.activity, id_str="123")
         self.assertEqual(self.run_main(activity, "123"), 0)
