@@ -26,6 +26,10 @@
     "power": "power",
     "no_power": "pace"
   },
+  "commute": {
+    "enabled": false,
+    "max_distance_km": 10
+  },
   "sync": {
     "page_size": 50,
     "lookback_days": 7

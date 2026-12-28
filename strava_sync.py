@@ -604,8 +604,12 @@ def process_activity(args, activity_id, activities, force=False):
     # additionally uses altitude and elapsed time from the same streams request.
     peak_line = compute_peak_line(activity_id, activity, track_points) if args.reorder_summitbag else ""
     # 通勤步：≤10km 的非通勤骑行攒通勤+静音改动（VirtualRide 在上方按室内跳过，不到这里）
-    commute_fix = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
-                   and (activity.get("distance") or 0) <= 10000
+    commute_config = getattr(args, "commute_config", None) or {}
+    commute_enabled = bool(commute_config.get("enabled"))
+    commute_max_m = float(commute_config.get("max_distance_km", 10)) * 1000
+    commute_fix = (commute_enabled
+                   and str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
+                   and (activity.get("distance") or 0) <= commute_max_m
                    and not activity.get("commute"))
     # 可见性：通勤骑行且尚未「只有你」的，visibility=only_me 随本次 PUT 一起提交。
     # 通勤 = 到站时已是通勤，或本轮会被标成通勤（≤10km 待翻）：只看 commute_fix
@@ -613,7 +617,8 @@ def process_activity(args, activity_id, activities, force=False):
     # 超 10km 的通勤骑行（2026-12-02 活动 21202704503，10.033km）。
     # 判定放在天气分支之前：天气已处理、无其它待改项时也会走到 PUT，
     # visibility 是 updates 里唯一的改动时同样会发 PUT，不会被提前返回跳过。
-    visibility_fix = (str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
+    visibility_fix = (commute_enabled
+                      and str(activity.get("sport_type", "")) in ("Ride", "EBikeRide")
                       and (activity.get("commute") or commute_fix)
                       and activity.get("visibility") != "only_me")
     map_style = map_style_for(args, activity)
@@ -762,6 +767,7 @@ def parse_args():
     args.usage = usage_tracker(config, ROOT) if args.activity_id is None else None
     args.lookback_days = config["sync"]["lookback_days"]
     args.map_style = config["map_style"]
+    args.commute_config = config.get("commute", {})
     args.track_multipoint = config["weather"]["track_multipoint"]
     args.override_gearaut = config["weather"]["override_gearaut"]
     args.weather_origin = config["weather"]["proxy_url"].rstrip("/")

@@ -131,7 +131,8 @@ class SyncFixture(unittest.TestCase):
                      "title_sync.py", "strava_api.py"):
             if (ROOT / name).exists():
                 shutil.copy2(ROOT / name, self.directory)
-        self.config = {"strava": {"client_id": "test-client-id", "client_secret": "test-client-secret"}}
+        self.config = {"strava": {"client_id": "test-client-id", "client_secret": "test-client-secret"},
+                       "commute": {"enabled": True}}
         (self.directory / "config.local.json").write_text(json.dumps(self.config))
         (self.directory / ".strava_tokens.json").write_text(json.dumps({
             "access_token": "test-access-token", "refresh_token": "test-refresh-token", "expires_at": 4102444800,
@@ -566,6 +567,18 @@ class SyncTests(SyncFixture):
         puts = [entry for entry in requests if entry.get("method") == "PUT"]
         self.assertEqual(len(puts), 1)
         self.assertIn("Not Powered By www.gearaut.com", puts[0]["body"]["description"])
+
+    def test_commute_fix_disabled_by_default(self):
+        # 通勤修正是个人偏好，仓库默认关：短骑行不标通勤、不改可见性
+        (self.directory / "config.local.json").write_text(json.dumps(
+            {"strava": self.config["strava"]}))
+        self.scenario["activity"] = dict(self.activity, sport_type="Ride", distance=8000.0,
+                                          commute=False, description=BLOCK)
+        self.assert_success(self.sync("--activity-id", "123"))
+        puts = [entry for entry in self.requests() if entry.get("method") == "PUT"]
+        for put in puts:
+            self.assertNotIn("commute", put["body"])
+            self.assertNotIn("visibility", put["body"])
 
     def test_short_ride_commute_fix_shares_one_put(self):
         # ≤10km 非通勤骑行：通勤+静音+可见性「只有你」与地图样式同一次 PUT

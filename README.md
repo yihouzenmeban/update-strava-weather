@@ -82,6 +82,7 @@ update-strava-weather/
 | `title` | 标题模板 `template`、标题更新开关 `enabled`、越野跑中文时段标题翻译开关 `translate_trail_run`（默认关） |
 | `weather` | 模板正文 `template`、可选外部模板路径 `template_file`、山峰匹配开关 `reorder_summitbag`（沿用旧名称）、轨迹多点采样开关 `track_multipoint`（默认开）、覆盖 gearaut 开关 `override_gearaut`（默认关，见同步规则）、[天气中转](MUSE.md#天气中转) `proxy_url` 和 `proxy_token` |
 | `map_style` | 地图样式开关 `enabled`、有功率数据时样式 `power`、无功率数据时样式 `no_power` |
+| `commute` | 通勤修正开关 `enabled`（默认关，见[通勤修正](#通勤修正)）、判定距离上限 `max_distance_km`（默认 10） |
 | `sync` | 分页大小、首次扫描及增量重叠天数 |
 | `webhook` | 验证令牌、同步延迟、监听地址及端口、回调路径、个人 Hooks |
 | `ngrok` | 域名、可执行文件路径、ngrok 自身配置文件路径 |
@@ -315,7 +316,7 @@ Strava 有新活动时官方把事件推送到你的回调地址，
 
 ## 通勤修正
 
-每次处理活动时，骑行（`Ride` / `EBikeRide`）距离 ≤10 km 且尚未标记通勤的，攒下 `commute=true` 与 `hide_from_home=true`（静音），与本次其它改动同一次 PUT 提交。可见性：每次处理通勤骑行时，只要可见性还不是「只有你」，就把 `visibility=only_me` 随本次其它改动同一次 PUT 提交；可见性是唯一需要改的项时 PUT 照发。Strava 2026-11-10 更新后 PUT 接受 `visibility` 参数，只能往更私密改（改回公开需在网页/App 里手动），2026-12-05 在测试活动上实测 PUT 生效。通勤的判定是到站时已是通勤，或本轮会被标成通勤（≤10 km 待翻）——只看距离会漏记超 10 km 的通勤骑行（2026-12-02 活动 21202704503，10.033 km），只看通勤是否刚被翻过会漏记到站已标通勤的（2026-11-10 活动 20920035302）。
+可选行为，默认关闭（`commute.enabled`，在 `config.local.json` 里设为 `true` 打开；判定距离上限 `commute.max_distance_km` 默认 10）。打开后每次处理活动时，骑行（`Ride` / `EBikeRide`）距离 ≤上限 且尚未标记通勤的，攒下 `commute=true` 与 `hide_from_home=true`（静音），与本次其它改动同一次 PUT 提交。可见性：每次处理通勤骑行时，只要可见性还不是「只有你」，就把 `visibility=only_me` 随本次其它改动同一次 PUT 提交；可见性是唯一需要改的项时 PUT 照发。Strava 2026-11-10 更新后 PUT 接受 `visibility` 参数，只能往更私密改（改回公开需在网页/App 里手动），2026-12-05 在测试活动上实测 PUT 生效。通勤的判定是到站时已是通勤，或本轮会被标成通勤（≤10 km 待翻）——只看距离会漏记超 10 km 的通勤骑行（2026-12-02 活动 21202704503，10.033 km），只看通勤是否刚被翻过会漏记到站已标通勤的（2026-11-10 活动 20920035302）。
 
 ## 山峰匹配
 
